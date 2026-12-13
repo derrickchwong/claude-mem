@@ -1,180 +1,98 @@
 ---
 title: "Cursor Integration"
-description: "Persistent AI memory for Cursor IDE - free tier options available"
+description: "Persistent memory for Cursor — install with npx, no git clone"
 ---
 
 # Cursor Integration
 
-> **Your AI stops forgetting. Give Cursor persistent memory.**
-
-Every Cursor session starts fresh - your AI doesn't remember what it worked on yesterday. Claude-mem changes that. Your agent builds cumulative knowledge about your codebase, decisions, and patterns over time.
+Give Cursor a memory that lasts across chats. The installer wires Cursor hooks (small scripts Cursor runs when a session starts, a file is read, or a tool runs), starts the local worker (the program that stores notes), and uses **CMEM Pro** (the hosted memory service) unless you pick another provider.
 
 <CardGroup cols={2}>
-  <Card title="Free to Start" icon="dollar-sign">
-    Works with Gemini's free tier (1500 req/day) - no subscription required
+  <Card title="One command" icon="terminal">
+    `npx claude-mem install` — do not clone the repo to install.
   </Card>
-  <Card title="Automatic Capture" icon="bolt">
-    MCP tools, shell commands, and file edits logged without effort
+  <Card title="CMEM Pro default" icon="cloud">
+    Memory notes are written off-plan through the hosted service unless you pick Gemini, OpenRouter, or your Anthropic plan.
   </Card>
-  <Card title="Smart Context" icon="brain">
-    Relevant history injected into every chat session
+  <Card title="Cursor hooks" icon="bolt">
+    Cursor has hooks. Grok Bot does not — that host is a [different guide](/grok-bot).
   </Card>
-  <Card title="Works Everywhere" icon="check">
-    With or without Claude Code subscription
+  <Card title="Memory viewer" icon="eye">
+    Open the worker URL printed at install to browse saved notes.
   </Card>
 </CardGroup>
 
-<Info>
-**No Claude Code subscription required.** Use Gemini (free tier) or OpenRouter as your AI provider.
-</Info>
-
-## How It Works
-
-Claude-mem integrates with Cursor through native hooks:
-
-1. **Session hooks** capture tool usage, file edits, and shell commands
-2. **AI extraction** compresses observations into semantic summaries
-3. **Context injection** loads relevant history into each new session
-4. **Memory viewer** at the worker URL shows your knowledge base
-
-## Installation Paths
-
-Choose the installation method that fits your setup:
-
-### Path A: Cursor-Only Users (No Claude Code)
-
-If you're using Cursor without a Claude Code subscription:
+## Install
 
 ```bash
-# Clone and build
-git clone https://github.com/thedotmack/claude-mem.git
-cd claude-mem && bun install && bun run build
-
-# Run interactive setup wizard
-bun run cursor:setup
+npx claude-mem install
 ```
 
-The setup wizard will:
-- Detect you don't have Claude Code
-- Help you choose and configure a free AI provider (Gemini recommended)
-- Install hooks automatically
-- Start the worker service
+When the installer lists your apps, pick **Cursor**. The three stages are: install runtime, sign in (device code; sign-in never asks for an email), then pick a memory provider. Before them, the installer asks once whether you want to share your email; press Enter to skip. **CMEM Pro is pre-selected.**
 
-**Detailed guides:**
-- [Gemini Setup](/cursor/gemini-setup) - Recommended free option (1500 req/day)
-- [OpenRouter Setup](/cursor/openrouter-setup) - 100+ models including free options
+Other provider choices: your Gemini key, your OpenRouter key, or your Anthropic plan (`--provider claude`, which skips the sign-in step; local installs send cmem.ai only your email and optional note if you share them when the installer asks, and a numbers-only usage summary (observation counts and token totals, no prompts, paths, or project names) when setup creates a sign-in link, and nothing else is sent to cmem.ai unless you choose to upload your prompts during browser setup). Details: [Installation](/installation).
 
-### Path B: Claude Code Users
+<Warning>
+`npm install -g claude-mem` installs the library only. It does **not** register Cursor hooks or start the worker. Always use `npx claude-mem install`.
+</Warning>
 
-If you have Claude Code installed:
+Do not clone this repository to install. Clone is for people changing the code.
+
+## Automatic recall
+
+Recall needs no setup. The installed hooks give each new chat the project's timeline once, when the chat starts. If your hooks come from an older install, the chat gets it with the first prompt instead; run `npx claude-mem install` again to move it to the start.
+
+### Keep the timeline in a project rule instead
+
+If your Cursor version does not pass hook context to the agent, keep the timeline in a rule file. Run this in the checkout:
 
 ```bash
-# Install the plugin (if not already)
-/plugin marketplace add thedotmack/claude-mem
-/plugin install claude-mem
-
-# Install Cursor hooks
-claude-mem cursor install
+npx claude-mem cursor install
+npx claude-mem cursor status
 ```
 
-The plugin uses Claude's SDK by default but you can switch to Gemini or OpenRouter anytime.
+This creates `.cursor/rules/claude-mem-context.mdc`, which Cursor adds to every chat, and refreshes it after each session summary. It adds no second set of capture hooks. While the rule holds the timeline, the hooks leave it out, so a chat never gets it twice. The rule lists recent work from all your agents. The hooks list Cursor's own work and add the saved facts of the latest observation.
 
-## Prerequisites
+The status command shows whether the rule is present and when it was written. Keep the generated file out of source control because it contains project memory. Run `npx claude-mem cursor uninstall` in that checkout to remove the rule and go back to the hooks. Capture and saved memories stay.
 
-<AccordionGroup>
-  <Accordion title="macOS">
-    - [Bun](https://bun.sh): `curl -fsSL https://bun.sh/install | bash`
-    - Cursor IDE
-    - jq and curl: `brew install jq curl`
-  </Accordion>
-  <Accordion title="Linux">
-    - [Bun](https://bun.sh): `curl -fsSL https://bun.sh/install | bash`
-    - Cursor IDE
-    - jq and curl: `apt install jq curl` or `dnf install jq curl`
-  </Accordion>
-  <Accordion title="Windows">
-    - [Bun](https://bun.sh): `powershell -c "irm bun.sh/install.ps1 | iex"`
-    - Cursor IDE
-    - PowerShell 5.1+ (included in Windows 10/11)
-    - Git for Windows
-  </Accordion>
-</AccordionGroup>
+## How it works
 
-## Quick Commands Reference
+1. **Hooks** record what the agent does in Cursor.
+2. **Worker** stores those notes on your machine (default `127.0.0.1`, port in `~/.claude-mem/.worker.port`).
+3. **Next chat** starts with the project timeline. MCP search can fetch full observations.
+4. **Viewer** at the worker URL shows the knowledge base.
 
-After installation, these commands are available from the claude-mem directory:
+Claude-Mem's own `search`, `timeline`, `get_observations` and `get_tool_uses` calls through its installed MCP servers are not recorded as new observations.
 
-| Command | Description |
-|---------|-------------|
-| `bun run cursor:setup` | Interactive setup wizard |
-| `bun run cursor:install` | Install Cursor hooks |
-| `bun run cursor:uninstall` | Remove Cursor hooks |
-| `bun run cursor:status` | Check hook installation status |
-| `bun run worker:start` | Start the worker service |
-| `bun run worker:stop` | Stop the worker service |
-| `bun run worker:status` | Check worker status |
+Never restart a healthy worker. The note queue sits in memory; a restart drops it.
 
-## Verifying Installation
+## Gemini or OpenRouter instead of CMEM Pro
 
-After setup, verify everything is working:
+- [Gemini](/cursor/gemini-setup) — your Google key, memory off-plan
+- [OpenRouter](/cursor/openrouter-setup) — your OpenRouter key. **Never** send a personal `sk-or-` key to `https://cmem.ai/api/inference`
 
-1. **Check worker status:**
-   ```bash
-   bun run worker:status
-   ```
+## Verify it worked
 
-2. **Check hook installation:**
-   ```bash
-   bun run cursor:status
-   ```
-
-3. **Open the memory viewer:**
-   Open the worker URL in your browser
-
-4. **Restart Cursor** and start a coding session - you should see context being captured
-
-## Provider Comparison
-
-| Provider | Cost | Rate Limit | Best For |
-|----------|------|------------|----------|
-| Gemini | Free tier | 1500 req/day | Individual use, getting started |
-| OpenRouter | Pay-per-use + free models | Varies by model | Model variety, high volume |
-| Claude SDK | Included with Claude Code | Unlimited | Claude Code subscribers |
-
-<Tip>
-**Recommendation:** Start with Gemini's free tier. It handles typical individual usage well. Switch to OpenRouter or Claude SDK if you need higher limits.
-</Tip>
+1. Restart Cursor after install so hooks load.
+2. Health: `curl -s "http://127.0.0.1:${CLAUDE_MEM_WORKER_PORT}/api/health"` (or the port in `~/.claude-mem/.worker.port`).
+3. Do a small unit of work, then open the worker URL. New notes should appear.
 
 ## Troubleshooting
 
-### Worker not starting
+### Nothing is being stored
 
-```bash
-# Check if port is in use
-lsof -i :YOUR_WORKER_PORT
-
-# Force restart
-bun run worker:stop && bun run worker:start
-
-# Check logs
-bun run worker:logs
-```
+- Confirm the worker is up. Do **not** restart it if it is already healthy.
+- Confirm you used `npx claude-mem install`, not a global `npm install`.
+- Restart Cursor once after install.
+- Logs: `~/.claude-mem/logs/claude-mem-YYYY-MM-DD.log`
 
 ### Hooks not firing
 
-1. Restart Cursor IDE after installation
-2. Check hooks are installed: `bun run cursor:status`
-3. Verify hooks.json exists in `.cursor/` directory
+Restart Cursor. Hooks live under `.cursor/` in the project or your user Cursor config after install.
 
-### No context appearing
+## Next steps
 
-1. Ensure worker is running: `bun run worker:status`
-2. Check that you have observations by opening the worker URL
-3. Verify your API key is configured correctly
-
-## Next Steps
-
-- [Gemini Setup Guide](/cursor/gemini-setup) - Detailed free tier setup
-- [OpenRouter Setup Guide](/cursor/openrouter-setup) - Configure OpenRouter
-- [Configuration Reference](../configuration) - All settings options
-- [Troubleshooting](../troubleshooting) - Common issues and solutions
+- [Installation](/installation) — installer stages and CMEM Pro
+- [CMEM Pro (manual / headless)](/cmem-pro-headless) — settings the installer writes
+- [Gemini](/cursor/gemini-setup) / [OpenRouter](/cursor/openrouter-setup)
+- [Search Tools](/usage/search-tools) — query project history

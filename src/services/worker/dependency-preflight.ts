@@ -3,6 +3,9 @@ import os from 'os';
 import fs from 'fs';
 import { sanitizeEnv } from '../../supervisor/env-sanitizer.js';
 import { findClaudeExecutable as defaultFindClaudeExecutable } from '../../shared/find-claude-executable.js';
+import { getUvxBinDirs } from '../../shared/uvx-bin-dirs.js';
+import { stripForeignPythonEnv } from '../../shared/uvx-env.js';
+import { providersMappedBySource } from '../../shared/provider-by-source.js';
 import { logger } from '../../utils/logger.js';
 import {
   clearDependencyStatus,
@@ -11,10 +14,13 @@ import {
   snapshotDependencyHealth,
   type DependencyHealthSnapshot,
 } from '../../shared/dependency-health.js';
+import { clearClaudeCliSelfHealAttempts } from './stale-spawn-recovery.js';
 
 interface DependencyPreflightSettings {
   CLAUDE_MEM_PROVIDER?: string;
+  CLAUDE_MEM_PROVIDER_BY_SOURCE?: unknown;
   CLAUDE_MEM_CHROMA_ENABLED?: string;
+  CLAUDE_MEM_CHROMA_UVX_PATH?: string;
 }
 
 interface ClassifiedClaudeSetupError {
@@ -25,7 +31,7 @@ interface ClassifiedClaudeSetupError {
 export interface WorkerDependencyPreflightOptions {
   settings: DependencyPreflightSettings;
   classifyClaudeError: (error: unknown) => ClassifiedClaudeSetupError;
-  findClaudeExecutable?: () => string;
+  findClaudeExecutable?: () => string | Promise<string>;
   env?: Record<string, string | undefined>;
   platform?: NodeJS.Platform;
   homedir?: () => string;
@@ -71,17 +77,6 @@ function pathSeparatorFor(platform: NodeJS.Platform): string {
   return platform === 'win32' ? ';' : ':';
 }
 
-function uvxBinDirs(options: Required<Pick<WorkerDependencyPreflightOptions, 'homedir' | 'isFile'>>, env: Record<string, string>): string[] {
-  const override = env.CLAUDE_MEM_CHROMA_UVX_PATH;
-  const dirs = [
-    override,
-    path.join(options.homedir(), '.local', 'bin'),
-    path.join(options.homedir(), '.cargo', 'bin'),
-  ].filter((dir): dir is string => Boolean(dir));
-
-  return dirs.map(dir => options.isFile(dir) ? path.dirname(dir) : dir);
-}
-
 function effectiveUvxEnv(options: WorkerDependencyPreflightOptions): Record<string, string> {
   const platform = options.platform ?? process.platform;
   const pathExists = options.pathExists ?? defaultPathExists;
@@ -92,7 +87,12 @@ function effectiveUvxEnv(options: WorkerDependencyPreflightOptions): Record<stri
   const separator = pathSeparatorFor(platform);
   const currentPathEntries = (env[pathKey] ?? '').split(separator).filter(Boolean);
   const have = new Set(currentPathEntries.map(entry => platform === 'win32' ? entry.toLowerCase() : entry));
-  const additions = uvxBinDirs({ homedir, isFile }, env).filter(dir => {
+  const additions = getUvxBinDirs({
+    homedir,
+    isFile,
+    override: options.settings.CLAUDE_MEM_CHROMA_UVX_PATH,
+    platform,
+  }).filter(dir => {
     if (!pathExists(dir)) return false;
     const key = platform === 'win32' ? dir.toLowerCase() : dir;
     return !have.has(key);
@@ -101,6 +101,14 @@ function effectiveUvxEnv(options: WorkerDependencyPreflightOptions): Record<stri
   if (additions.length > 0) {
     env[pathKey] = [...additions, ...currentPathEntries].join(separator);
   }
+
+  // Defense in depth for #3552. Today this env is only read for its PATH key
+  // (hasExecutableOnPath / resolveUvxCommand probe the filesystem with it and
+  // never spawn), so stripping changes no current behavior — it exists so that
+  // the day someone does hand this env to a child, it cannot carry a foreign
+  // interpreter in. The env that actually reaches chroma-mcp is built by
+  // ChromaMcpManager.getUvxPreflightEnv(), which applies the same rule.
+  stripForeignPythonEnv(env);
 
   return env;
 }
@@ -138,7 +146,7 @@ function resolveUvxCommand(options: WorkerDependencyPreflightOptions): string {
 
   const isFile = options.isFile ?? defaultIsFile;
   const env = effectiveUvxEnv(options);
-  const override = env.CLAUDE_MEM_CHROMA_UVX_PATH;
+  const override = options.settings.CLAUDE_MEM_CHROMA_UVX_PATH;
   if (override && isFile(override)) {
     return override;
   }
@@ -154,15 +162,19 @@ function resolveUvxCommand(options: WorkerDependencyPreflightOptions): string {
   return 'uvx.exe';
 }
 
-export function runWorkerDependencyPreflight(options: WorkerDependencyPreflightOptions): DependencyHealthSnapshot {
+export async function runWorkerDependencyPreflight(options: WorkerDependencyPreflightOptions): Promise<DependencyHealthSnapshot> {
   const provider = options.settings.CLAUDE_MEM_PROVIDER || 'claude';
   const chromaEnabled = options.settings.CLAUDE_MEM_CHROMA_ENABLED !== 'false';
 
-  if (provider === 'claude') {
+  // A provider mapped per source can need the Claude CLI even when the global one does not.
+  const needsClaudeCli = provider === 'claude' || providersMappedBySource(options.settings.CLAUDE_MEM_PROVIDER_BY_SOURCE).includes('claude');
+
+  if (needsClaudeCli) {
     const findClaudeExecutable = options.findClaudeExecutable ?? (() => defaultFindClaudeExecutable('WORKER'));
     try {
-      findClaudeExecutable();
+      await findClaudeExecutable();
       clearDependencyStatus('claude_cli');
+      clearClaudeCliSelfHealAttempts();
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
       const classified = options.classifyClaudeError(error);

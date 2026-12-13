@@ -33,13 +33,13 @@ smart_search(query="shutdown", path="./src", max_results=15)
 
 ```
 -- Matching Symbols --
-  function performGracefulShutdown (services/infrastructure/GracefulShutdown.ts:56)
-  function httpShutdown (services/infrastructure/HealthMonitor.ts:92)
-  method WorkerService.shutdown (services/worker-service.ts:846)
+  function performGracefulShutdown (src/services/infrastructure/GracefulShutdown.ts:56)
+  function httpShutdown (src/services/infrastructure/HealthMonitor.ts:92)
+  method WorkerService.shutdown (src/services/worker-service.ts:846)
 
 -- Folded File Views --
-  services/infrastructure/GracefulShutdown.ts (7 symbols)
-  services/worker-service.ts (12 symbols)
+  src/services/infrastructure/GracefulShutdown.ts (7 symbols)
+  src/services/worker-service.ts (12 symbols)
 ```
 
 This is your discovery tool. It finds relevant files AND shows their structure. No Glob/find pre-scan needed.
@@ -49,12 +49,12 @@ This is your discovery tool. It finds relevant files AND shows their structure. 
 - `query` (string, required) -- What to search for (function name, concept, class name)
 - `path` (string) -- Root directory to search (defaults to cwd)
 - `max_results` (number) -- Max matching symbols, default 20, max 50
-- `file_pattern` (string, optional) -- Filter to specific files/paths
+- `file_pattern` (string, optional) -- Filter to specific files/paths. It is matched against paths below `path`, relative to the searched directory, so with `path="./src"` use `file_pattern="services"`, not the reported `src/services`.
 
 ### Step 2: Outline -- Get File Structure
 
 ```
-smart_outline(file_path="services/worker-service.ts")
+smart_outline(file_path="src/services/worker-service.ts")
 ```
 
 **Returns:** Complete structural skeleton -- all functions, classes, methods, properties, imports (~1-2k tokens per file)
@@ -70,14 +70,14 @@ smart_outline(file_path="services/worker-service.ts")
 Review symbols from Steps 1-2. Pick the ones you need. Unfold only those:
 
 ```
-smart_unfold(file_path="services/worker-service.ts", symbol_name="shutdown")
+smart_unfold(file_path="src/services/worker-service.ts", symbol_name="shutdown")
 ```
 
 **Returns:** Full source code of the specified symbol including JSDoc, decorators, and complete implementation (~400-2,100 tokens depending on symbol size). AST node boundaries guarantee completeness regardless of symbol size — unlike Read + agent summarization, which may truncate long methods.
 
 **Parameters:**
 
-- `file_path` (string, required) -- Path to the file (as returned by search/outline)
+- `file_path` (string, required) -- Path to the file from the workspace, as smart_search reports it
 - `symbol_name` (string, required) -- Name of the function/class/method to expand
 
 ## When to Use Standard Tools Instead
@@ -98,16 +98,16 @@ For code files over ~100 lines, prefer smart_outline + smart_unfold over Read.
 ```
 1. smart_search(query="shutdown", path="./src")
    -> 14 symbols across 7 files, full picture in one call
-2. smart_unfold(file_path="services/infrastructure/GracefulShutdown.ts", symbol_name="performGracefulShutdown")
+2. smart_unfold(file_path="src/services/infrastructure/GracefulShutdown.ts", symbol_name="performGracefulShutdown")
    -> See the core implementation
 ```
 
 **Navigate a large file:**
 
 ```
-1. smart_outline(file_path="services/worker-service.ts")
+1. smart_outline(file_path="src/services/worker-service.ts")
    -> 1,466 tokens: 12 functions, WorkerService class with 24 members
-2. smart_unfold(file_path="services/worker-service.ts", symbol_name="startSessionProcessor")
+2. smart_unfold(file_path="src/services/worker-service.ts", symbol_name="startSessionProcessor")
    -> 1,610 tokens: the specific method you need
 Total: ~3,076 tokens vs ~12,000 to Read the full file
 ```
@@ -146,7 +146,8 @@ Use smart_* tools for code exploration, Read for non-code files. Mix freely.
 
 ## Language Support
 
-Smart-explore uses **tree-sitter AST parsing** for structural analysis. Unsupported file types fall back to text-based search.
+Smart-explore uses **tree-sitter AST parsing** for structural analysis. For file
+contents outside its language support, use a text-search tool such as `rg`.
 
 ### Bundled Languages
 
@@ -162,26 +163,21 @@ Smart-explore uses **tree-sitter AST parsing** for structural analysis. Unsuppor
 | Java | `.java` |
 | C | `.c`, `.h` |
 | C++ | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh` |
+| Delphi / Pascal | `.pas`, `.dpr`, `.dpk`, `.lpr`, `.pp` |
 
-Files with unrecognized extensions are parsed as plain text — `smart_search` still works (grep-style), but `smart_outline` and `smart_unfold` will not extract structured symbols.
+Files with unrecognized extensions do not produce structured symbols for
+`smart_outline` or `smart_unfold`. `smart_search` is not a general file-content
+search: its extension filter can exclude unsupported files, and files without
+symbols can match only by path. Use `rg` or another text-search tool to search
+their contents.
 
-### Custom Grammars (`.claude-mem.json`)
+### Additional languages
 
-You can register additional tree-sitter grammars for file types not in the bundled list. Create or update `.claude-mem.json` in your project root:
-
-```json
-{
-  "grammars": {
-    "solidity": {
-      "package": "tree-sitter-solidity",
-      "extensions": [".sol"],
-      "query": "solidity-query.scm"
-    }
-  }
-}
-```
-
-Each key is a language name. `package` is the npm package of the tree-sitter grammar and `extensions` lists the file extensions it covers; the package must be installed in the project's `node_modules` (`npm install tree-sitter-solidity`). `query` (optional) is a path, relative to the config file, to a tree-sitter query whose captures (`@func`, `@cls`, `@method`, `@iface`, `@enm`, `@struct_def`, `@imp`) extract symbols. Without `query`, a minimal generic pattern is used — it only matches grammars that define `function_declaration`/`class_declaration` node types, and query compilation fails silently (0 symbols) for grammars that lack them, so a custom query is effectively required for most languages. Once registered, `smart_outline` and `smart_unfold` parse those extensions structurally instead of falling back to plain text.
+Custom tree-sitter grammars cannot currently be registered through `.claude-mem.json`.
+Installing a grammar in a project's `node_modules` does not enable structural
+parsing for its extensions. Support must be added to the shipped language map,
+grammar packages and symbol queries before `smart_outline` and `smart_unfold`
+can use it.
 
 ### Markdown Special Support
 

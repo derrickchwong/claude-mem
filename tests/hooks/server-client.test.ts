@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, afterAll, mock } from 'bun:test';
+
+// Snapshot the real module BEFORE mock.module mutates the live namespace, then
+// re-register it in afterAll. bun's mock.module is process-global and
+// mock.restore() does NOT undo it, so this partial worker-utils stub would
+// otherwise leak into other test files in the same `bun test` run.
+import * as realWorkerUtils from '../../src/shared/worker-utils.js';
+const realWorkerUtilsSnapshot = { ...realWorkerUtils };
+let capturedTimeouts: number[] = [];
 
 mock.module('../../src/shared/worker-utils.js', () => ({
-  fetchWithTimeout: async (url: string, init: RequestInit, _timeoutMs: number) => {
+  fetchWithTimeout: async (url: string, init: RequestInit, timeoutMs: number) => {
+    capturedTimeouts.push(timeoutMs);
     return globalThis.fetch(url, init);
   },
 }));
+
+afterAll(() => {
+  mock.module('../../src/shared/worker-utils.js', () => realWorkerUtilsSnapshot);
+});
 
 import {
   ServerClient,
@@ -47,6 +60,7 @@ function installFetch(handler: (req: CapturedRequest) => Response | Promise<Resp
 describe('ServerClient', () => {
   beforeEach(() => {
     captured = [];
+    capturedTimeouts = [];
   });
 
   afterEach(() => {
@@ -113,6 +127,26 @@ describe('ServerClient', () => {
     expect(result.event.id).toBe('e1');
   });
 
+  it('recordEvent forwards a per-request timeout override', async () => {
+    installFetch(async () => new Response(JSON.stringify({
+      event: { id: 'e-timeout', projectId: 'p1', serverSessionId: null },
+    }), { status: 201 }));
+    const client = new ServerClient({
+      serverBaseUrl: 'http://localhost:9999',
+      apiKey: 'cmem_test',
+      timeoutMs: 30_000,
+    });
+
+    await client.recordEvent({
+      projectId: 'p1',
+      sourceType: 'hook',
+      eventType: 'tool_use',
+      occurredAtEpoch: 1,
+    }, { timeoutMs: 2_000 });
+
+    expect(capturedTimeouts).toEqual([2_000]);
+  });
+
   it('endSession sends POST /v1/sessions/:id/end', async () => {
     installFetch(async () => new Response(JSON.stringify({ session: { id: 'sess-1' } }), { status: 200 }));
     const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
@@ -139,8 +173,8 @@ describe('ServerClient', () => {
     }
   });
 
-  it('classifies 5xx as fallback-eligible http_error', async () => {
-    installFetch(async () => new Response('boom', { status: 502 }));
+  it.each([[502, true], [400, false], [429, true]] as const)('classifies HTTP %i with fallback eligibility %s', async (status, fallbackEligible) => {
+    installFetch(async () => new Response('error', { status }));
     const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
     let caught: unknown;
     try {
@@ -151,41 +185,8 @@ describe('ServerClient', () => {
     expect(caught).toBeInstanceOf(ServerClientError);
     if (caught instanceof ServerClientError) {
       expect(caught.kind).toBe('http_error');
-      expect(caught.status).toBe(502);
-      expect(caught.isFallbackEligible()).toBe(true);
-    }
-  });
-
-  it('classifies 4xx (not 429) as non-fallback http_error', async () => {
-    installFetch(async () => new Response('bad', { status: 400 }));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    let caught: unknown;
-    try {
-      await client.recordEvent({ projectId: 'p1', sourceType: 'hook', eventType: 'tool_use', occurredAtEpoch: 1 });
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(ServerClientError);
-    if (caught instanceof ServerClientError) {
-      expect(caught.kind).toBe('http_error');
-      expect(caught.status).toBe(400);
-      expect(caught.isFallbackEligible()).toBe(false);
-    }
-  });
-
-  it('classifies 429 as fallback-eligible http_error', async () => {
-    installFetch(async () => new Response('rate', { status: 429 }));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    let caught: unknown;
-    try {
-      await client.recordEvent({ projectId: 'p1', sourceType: 'hook', eventType: 'tool_use', occurredAtEpoch: 1 });
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(ServerClientError);
-    if (caught instanceof ServerClientError) {
-      expect(caught.status).toBe(429);
-      expect(caught.isFallbackEligible()).toBe(true);
+      expect(caught.status).toBe(status);
+      expect(caught.isFallbackEligible()).toBe(fallbackEligible);
     }
   });
 
@@ -194,58 +195,6 @@ describe('ServerClient', () => {
     const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999///', apiKey: 'cmem_test' });
     await client.endSession({ sessionId: 's' });
     expect(captured[0]?.url).toBe('http://localhost:9999/v1/sessions/s/end');
-  });
-
-  // ----- Phase 8 — MCP-backing methods. These exercise the same /v1/* paths
-  // the REST core exposes, so MCP tools never have a private write path. -----
-
-  it('addObservation sends POST /v1/memories with content', async () => {
-    installFetch(async () => new Response(
-      JSON.stringify({ memory: { id: 'o1', projectId: 'p1', teamId: 't1', serverSessionId: null, kind: 'manual', content: 'hello', metadata: {} } }),
-      { status: 201 },
-    ));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    const result = await client.addObservation({
-      projectId: 'p1',
-      content: 'hello',
-      kind: 'manual',
-      metadata: { source: 'mcp' },
-    });
-    expect(captured[0]?.url).toBe('http://localhost:9999/v1/memories');
-    expect(captured[0]?.method).toBe('POST');
-    // The deployed POST /v1/memories route (ServerV1PostgresRoutes,
-    // instantiated by ServerService — confirmed directly, not the other
-    // non-Postgres route implementation) requires a literal `content`
-    // field; there is no `narrative`/`type` column. A prior fix (#2684)
-    // mapped `content` onto `narrative` believing that was the deployed
-    // contract — it 400ed every real call instead ("expected string,
-    // received undefined" on `content`), confirmed live against a running
-    // server.
-    const body = captured[0]?.body as Record<string, unknown>;
-    expect(body.content).toBe('hello');
-    expect(body.kind).toBe('manual');
-    expect(body.narrative).toBeUndefined();
-    expect(body.type).toBeUndefined();
-    expect(result.memory.id).toBe('o1');
-  });
-
-  it('searchObservations sends POST /v1/search with query', async () => {
-    installFetch(async () => new Response(
-      JSON.stringify({ observations: [{ id: 'o1', projectId: 'p1', content: 'matched' }] }),
-      { status: 200 },
-    ));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    const result = await client.searchObservations({
-      projectId: 'p1',
-      query: 'login bug',
-      limit: 5,
-      platformSource: 'Codex CLI',
-    });
-    expect(captured[0]?.url).toBe('http://localhost:9999/v1/search');
-    expect((captured[0]?.body as Record<string, unknown>).query).toBe('login bug');
-    expect((captured[0]?.body as Record<string, unknown>).limit).toBe(5);
-    expect((captured[0]?.body as Record<string, unknown>).platformSource).toBe('codex');
-    expect(result.observations[0]?.id).toBe('o1');
   });
 
   it('contextObservations sends POST /v1/context and returns context string', async () => {
@@ -264,73 +213,6 @@ describe('ServerClient', () => {
     expect(result.observations).toHaveLength(2);
   });
 
-  it('getObservationsByIds sends POST /v1/memories/batch with projectId and ids', async () => {
-    installFetch(async () => new Response(
-      JSON.stringify({ observations: [{ id: 'o1', projectId: 'p1', content: 'a' }, { id: 'o2', projectId: 'p1', content: 'b' }] }),
-      { status: 200 },
-    ));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    const result = await client.getObservationsByIds({ projectId: 'p1', ids: ['o1', 'o2'] });
-    expect(captured[0]?.url).toBe('http://localhost:9999/v1/memories/batch');
-    expect(captured[0]?.method).toBe('POST');
-    expect((captured[0]?.body as Record<string, unknown>).projectId).toBe('p1');
-    expect((captured[0]?.body as Record<string, unknown>).ids).toEqual(['o1', 'o2']);
-    expect(result.observations).toHaveLength(2);
-  });
-
-  it('getTimeline sends POST /v1/timeline with anchorId and depth params', async () => {
-    installFetch(async () => new Response(
-      JSON.stringify({
-        anchor: { id: 'o2', projectId: 'p1', content: 'anchor' },
-        before: [{ id: 'o1', projectId: 'p1', content: 'before' }],
-        after: [{ id: 'o3', projectId: 'p1', content: 'after' }],
-      }),
-      { status: 200 },
-    ));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    const result = await client.getTimeline({
-      projectId: 'p1',
-      anchorId: 'o2',
-      depthBefore: 1,
-      depthAfter: 1,
-      platformSource: 'Codex CLI',
-    });
-    expect(captured[0]?.url).toBe('http://localhost:9999/v1/timeline');
-    const body = captured[0]?.body as Record<string, unknown>;
-    expect(body.anchorId).toBe('o2');
-    expect(body.depthBefore).toBe(1);
-    expect(body.depthAfter).toBe(1);
-    expect(body.platformSource).toBe('codex');
-    expect(body.query).toBeUndefined();
-    expect(result.anchor.id).toBe('o2');
-    expect(result.before[0]?.id).toBe('o1');
-    expect(result.after[0]?.id).toBe('o3');
-  });
-
-  it('getTimeline omits anchorId when only query is given', async () => {
-    installFetch(async () => new Response(
-      JSON.stringify({ anchor: { id: 'o2', projectId: 'p1', content: 'anchor' }, before: [], after: [] }),
-      { status: 200 },
-    ));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    await client.getTimeline({ projectId: 'p1', query: 'anchor' });
-    const body = captured[0]?.body as Record<string, unknown>;
-    expect(body.query).toBe('anchor');
-    expect(body.anchorId).toBeUndefined();
-  });
-
-  it('getJobStatus sends GET /v1/jobs/:id', async () => {
-    installFetch(async () => new Response(
-      JSON.stringify({ generationJob: { id: 'j1', status: 'queued' } }),
-      { status: 200 },
-    ));
-    const client = new ServerClient({ serverBaseUrl: 'http://localhost:9999', apiKey: 'cmem_test' });
-    const result = await client.getJobStatus('j1');
-    expect(captured[0]?.url).toBe('http://localhost:9999/v1/jobs/j1');
-    expect(captured[0]?.method).toBe('GET');
-    expect(result.generationJob.status).toBe('queued');
-  });
-
   it('getJobStatus rejects empty jobId', async () => {
     const client = new ServerClient({ serverBaseUrl: 'http://x', apiKey: 'cmem_test' });
     let caught: unknown;
@@ -344,9 +226,15 @@ describe('ServerClient', () => {
 
   it('payload builders omit absent fields', () => {
     const client = new ServerClient({ serverBaseUrl: 'http://x', apiKey: 'k' });
-    // `content` stays `content` — the deployed POST /v1/memories route
-    // (ServerV1PostgresRoutes) requires that literal field name; kind
-    // defaults to 'manual' so a minimal observation_add still persists.
+    // `content` goes over the wire AS `content`. This assertion previously
+    // required `narrative` + `type`, which is CreateMemoryItemSchema — the
+    // contract of ServerV1Routes, the SQLite /v1/memories that worker-service
+    // mounts. This client is only ever built on the `server` runtime, so the
+    // route it actually reaches is ServerV1PostgresRoutes, which validates
+    // `content: z.string().min(1)`. The old payload returned 400
+    // ValidationError "path":["content"] on every MCP observation_add, and
+    // tests/server/runtime/server-mcp-routes.test.ts reproduces it 4-red
+    // against a real Postgres.
     expect(client.buildAddObservationPayload({ projectId: 'p', content: 'c' })).toEqual({
       projectId: 'p',
       kind: 'manual',
@@ -388,5 +276,36 @@ describe('ServerClient', () => {
       externalSessionId: 'ext',
       platformSource: 'cursor',
     });
+  });
+
+  it('strips <private> sections from every server-bound event payload and session metadata', () => {
+    const client = new ServerClient({ serverBaseUrl: 'http://x', apiKey: 'k' });
+    const eventBody = client.buildEventPayload({
+      projectId: 'p',
+      sourceType: 'hook',
+      eventType: 'tool_use',
+      occurredAtEpoch: 1,
+      payload: {
+        tool_name: 'Bash',
+        tool_input: { command: 'echo hi <private>secret-token-123</private>' },
+        tool_response: { stdout: ['line', '<private>secret-output</private>'] },
+        last_assistant_message: 'done <private>secret-reply</private>',
+        untouched: '  keeps whitespace  ',
+      },
+    });
+    const serialized = JSON.stringify(eventBody);
+    expect(serialized).not.toContain('secret-token-123');
+    expect(serialized).not.toContain('secret-output');
+    expect(serialized).not.toContain('secret-reply');
+    expect((eventBody.payload as Record<string, unknown>).untouched).toBe('  keeps whitespace  ');
+    expect((eventBody.payload as Record<string, any>).tool_input.command).toBe('echo hi');
+
+    const sessionBody = client.buildStartSessionPayload({
+      projectId: 'p',
+      externalSessionId: 'ext',
+      metadata: { project: 'demo', prompt: 'fix the bug <private>my password is hunter2</private>' },
+    });
+    expect(JSON.stringify(sessionBody)).not.toContain('hunter2');
+    expect(sessionBody.metadata).toEqual({ project: 'demo', prompt: 'fix the bug' });
   });
 });

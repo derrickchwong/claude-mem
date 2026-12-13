@@ -14,6 +14,9 @@
 import { fetchWithTimeout } from '../../shared/worker-utils.js';
 import { HOOK_TIMEOUTS, getTimeout } from '../../shared/hook-constants.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
+import { stripMemoryTags, stripMemoryTagsFromJsonStrings } from '../../utils/tag-stripping.js';
+import { redactJsonStrings } from '../../utils/redaction.js';
+import { retainTextHeadTail } from '../../shared/text-truncation.js';
 
 const DEFAULT_TIMEOUT_MS = getTimeout(HOOK_TIMEOUTS.API_REQUEST);
 
@@ -57,6 +60,10 @@ export class ServerClientError extends Error {
 export interface ServerClientConfig {
   serverBaseUrl: string;
   apiKey: string;
+  timeoutMs?: number;
+}
+
+export interface ServerRequestOptions {
   timeoutMs?: number;
 }
 
@@ -132,6 +139,10 @@ export interface ServerEndSessionResponse {
 export interface ServerAddObservationRequest {
   projectId: string;
   serverSessionId?: string | null;
+  // Callers inside a session know the agent's own session id, not the
+  // server_sessions row UUID; the server resolves it (mirrors /v1/events).
+  contentSessionId?: string | null;
+  platformSource?: string | null;
   kind?: string;
   content: string;
   metadata?: Record<string, unknown>;
@@ -169,16 +180,27 @@ export interface ServerSearchObservationsResponse {
 
 // Phase 8 — context pack for prompt injection. Server returns both the
 // matched observations AND a pre-joined `context` string.
-//
-// `query` is optional (see plans/2026-07-13-session-start-context-injection-
-// server-mode.md / #2991): SessionStart injection has no search term, just
-// "what's recent for this project" — the server falls back to recency order
-// when `query` is omitted.
 export interface ServerContextObservationsRequest {
   projectId: string;
+  // OPTIONAL, and the whole session-start read depends on it being optional.
+  // With a query the route is FTS and answers by relevance; with the key ABSENT
+  // it answers by recency, which is what a session-start block is. An empty
+  // STRING is not the same thing -- the route's schema requires >=1 character
+  // and rejects `""` -- so the key must be omitted, never blanked.
   query?: string;
   limit?: number;
+  // In recency mode, reserve this portion of limit for session summaries.
+  summaryLimit?: number;
   platformSource?: string | null;
+  // Folder labels (observations.metadata.project) to scope the read to. Omitted
+  // or empty means every folder in the server project.
+  folderProjects?: string[];
+  // Leave out rows generated from subagent events (CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY).
+  excludeSubagents?: boolean;
+  // Active-mode filters for observations. Empty selects none; summaries keep
+  // their own allowance. Omitted preserves the unfiltered API contract.
+  observationTypes?: string[];
+  observationConcepts?: string[];
 }
 
 export interface ServerContextObservationsResponse {
@@ -191,6 +213,35 @@ export interface ServerContextObservationsResponse {
   context: string;
 }
 
+export interface ServerTimelineRequest {
+  projectId: string;
+  anchorId: string;
+  depthBefore?: number;
+  depthAfter?: number;
+}
+export interface ServerSelectedObservationsRequest {
+  projectId: string;
+  ids: string[];
+}
+
+// Per-prompt injection (CLAUDE_MEM_SEMANTIC_INJECT): observations near the
+// prompt in meaning, rendered like the worker's /api/context/semantic.
+export interface ServerSemanticContextRequest {
+  projectId: string;
+  query: string;
+  limit?: number;
+  platformSource?: string | null;
+  folderProjects?: string[];
+  // The Claude Code session id, as on /v1/sessions/start and /v1/events, so
+  // the server can leave out the asking session's own recent observations.
+  contentSessionId?: string | null;
+}
+
+export interface ServerSemanticContextResponse {
+  context: string;
+  count: number;
+}
+
 // Phase 8 — generation job status, scoped by api-key team/project.
 export interface ServerJobStatusResponse {
   generationJob: {
@@ -198,40 +249,6 @@ export interface ServerJobStatusResponse {
     status: string;
     [key: string]: unknown;
   };
-}
-
-// Server-runtime backing for the legacy worker-mode MCP tool
-// `get_observations` ("Step 3: fetch full details for filtered IDs").
-export interface ServerGetObservationsByIdsRequest {
-  projectId: string;
-  ids: string[];
-}
-
-export interface ServerGetObservationsByIdsResponse {
-  observations: Array<{
-    id: string;
-    projectId: string;
-    content: string;
-    [key: string]: unknown;
-  }>;
-}
-
-// Server-runtime backing for the legacy worker-mode MCP tool `timeline`
-// ("Step 2: get context around results"). Pass `anchorId` directly, or
-// `query` to have the server resolve an anchor from the top search hit.
-export interface ServerTimelineRequest {
-  projectId: string;
-  anchorId?: string;
-  query?: string;
-  depthBefore?: number;
-  depthAfter?: number;
-  platformSource?: string | null;
-}
-
-export interface ServerTimelineResponse {
-  anchor: { id: string; projectId: string; content: string; [key: string]: unknown };
-  before: Array<{ id: string; projectId: string; content: string; [key: string]: unknown }>;
-  after: Array<{ id: string; projectId: string; content: string; [key: string]: unknown }>;
 }
 
 export class ServerClient {
@@ -245,15 +262,21 @@ export class ServerClient {
     this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
-  async startSession(input: ServerStartSessionRequest): Promise<ServerStartSessionResponse> {
+  async startSession(
+    input: ServerStartSessionRequest,
+    options: ServerRequestOptions = {},
+  ): Promise<ServerStartSessionResponse> {
     const body = this.buildStartSessionPayload(input);
-    return this.request<ServerStartSessionResponse>('POST', '/v1/sessions/start', body);
+    return this.request<ServerStartSessionResponse>('POST', '/v1/sessions/start', body, options);
   }
 
-  async recordEvent(input: ServerRecordEventRequest): Promise<ServerRecordEventResponse> {
+  async recordEvent(
+    input: ServerRecordEventRequest,
+    options: ServerRequestOptions = {},
+  ): Promise<ServerRecordEventResponse> {
     const body = this.buildEventPayload(input);
     const path = input.generate === false ? '/v1/events?generate=false' : '/v1/events';
-    return this.request<ServerRecordEventResponse>('POST', path, body);
+    return this.request<ServerRecordEventResponse>('POST', path, body, options);
   }
 
   async endSession(input: ServerEndSessionRequest): Promise<ServerEndSessionResponse> {
@@ -293,16 +316,56 @@ export class ServerClient {
     );
   }
 
-  // Phase 8 — MCP `observation_context`. Same FTS surface as search, but
-  // returns a pre-joined context string suitable for direct prompt injection.
+  async timelineObservations(input: ServerTimelineRequest): Promise<ServerSearchObservationsResponse> {
+    return this.request<ServerSearchObservationsResponse>('POST', '/v1/timeline', input);
+  }
+
+  async selectedObservations(input: ServerSelectedObservationsRequest): Promise<ServerSearchObservationsResponse> {
+    return this.request<ServerSearchObservationsResponse>('POST', '/v1/observations/batch', input);
+  }
+
+  // Phase 8 — MCP `observation_context` and the server-runtime session-start
+  // read. With a query this is the same FTS surface as search; without one the
+  // route returns the most recent rows. Either way it also returns a pre-joined
+  // context string.
   async contextObservations(
     input: ServerContextObservationsRequest,
+    options: ServerRequestOptions = {},
   ): Promise<ServerContextObservationsResponse> {
-    return this.request<ServerContextObservationsResponse>(
-      'POST',
-      '/v1/context',
-      this.buildSearchPayload(input),
-    );
+    // Built here rather than through buildSearchPayload(): that helper is the
+    // /v1/search contract, where a query is genuinely required, and widening it
+    // would let a search ship without one.
+    const payload: Record<string, unknown> = { projectId: input.projectId };
+    if (input.query !== undefined) payload.query = input.query;
+    if (input.limit !== undefined) payload.limit = input.limit;
+    if (input.summaryLimit !== undefined) payload.summaryLimit = input.summaryLimit;
+    if (input.platformSource !== undefined) {
+      payload.platformSource = normalizePlatformSourceField(input.platformSource);
+    }
+    if (input.folderProjects && input.folderProjects.length > 0) {
+      payload.folderProjects = input.folderProjects;
+    }
+    if (input.excludeSubagents !== undefined) payload.excludeSubagents = input.excludeSubagents;
+    if (input.observationTypes !== undefined) payload.observationTypes = input.observationTypes;
+    if (input.observationConcepts !== undefined) payload.observationConcepts = input.observationConcepts;
+    return this.request<ServerContextObservationsResponse>('POST', '/v1/context', payload, options);
+  }
+
+  async semanticContext(
+    input: ServerSemanticContextRequest,
+    options: ServerRequestOptions = {},
+  ): Promise<ServerSemanticContextResponse> {
+    // The query is the user's prompt; <private> sections never leave the hook.
+    const payload: Record<string, unknown> = { projectId: input.projectId, query: stripMemoryTags(input.query) };
+    if (input.limit !== undefined) payload.limit = input.limit;
+    if (input.platformSource !== undefined) {
+      payload.platformSource = normalizePlatformSourceField(input.platformSource);
+    }
+    if (input.folderProjects && input.folderProjects.length > 0) {
+      payload.folderProjects = input.folderProjects;
+    }
+    if (input.contentSessionId) payload.contentSessionId = input.contentSessionId;
+    return this.request<ServerSemanticContextResponse>('POST', '/v1/context/semantic', payload, options);
   }
 
   // Phase 8 — MCP `observation_generation_status`. Server returns the same
@@ -318,70 +381,48 @@ export class ServerClient {
     );
   }
 
-  // MCP `get_observations` server-runtime path. Calls `/v1/memories/batch`
-  // rather than looping `/v1/memories/:id` per id, so a multi-id fetch is one
-  // round trip instead of N.
-  async getObservationsByIds(
-    input: ServerGetObservationsByIdsRequest,
-  ): Promise<ServerGetObservationsByIdsResponse> {
-    return this.request<ServerGetObservationsByIdsResponse>(
-      'POST',
-      '/v1/memories/batch',
-      { projectId: input.projectId, ids: input.ids },
-    );
-  }
-
-  // MCP `timeline` server-runtime path. Calls `/v1/timeline`, which resolves
-  // an anchor from `query` server-side when `anchorId` is omitted.
-  async getTimeline(input: ServerTimelineRequest): Promise<ServerTimelineResponse> {
-    return this.request<ServerTimelineResponse>(
-      'POST',
-      '/v1/timeline',
-      {
-        projectId: input.projectId,
-        ...(input.anchorId !== undefined ? { anchorId: input.anchorId } : {}),
-        ...(input.query !== undefined ? { query: input.query } : {}),
-        ...(input.depthBefore !== undefined ? { depthBefore: input.depthBefore } : {}),
-        ...(input.depthAfter !== undefined ? { depthAfter: input.depthAfter } : {}),
-        ...(input.platformSource !== undefined ? { platformSource: normalizePlatformSourceField(input.platformSource) } : {}),
-      },
-    );
-  }
-
   buildAddObservationPayload(
     input: ServerAddObservationRequest,
   ): Record<string, unknown> {
-    // The `#2684` comment this replaced described a `memory_items`/
-    // `narrative`/`CreateMemoryItemSchema` write-path contract that isn't
-    // what's actually deployed: `ServerV1PostgresRoutes` (instantiated by
-    // `ServerService`, confirmed directly) persists straight to the
-    // `observations` table and its `POST /v1/memories` Zod schema requires a
-    // literal `content` field — there is no `narrative`/`type` field at all.
-    // Sending `narrative` instead of `content` 400ed every `observation_add`
-    // call ("expected string, received undefined" on `content`), verified
-    // live against a real deployed server. `title` was similarly hoisted out
-    // of `metadata` for a `title` column that schema doesn't have either;
-    // dropped — it's silently stripped either way, and any caller-supplied
-    // title already round-trips through the `metadata` passthrough below.
+    // Write-path contract. This client is constructed ONLY on the `server`
+    // runtime (runtime-selector.ts `buildServerContext`), so the only
+    // /v1/memories it can ever reach is ServerV1PostgresRoutes, which validates
+    // `content: z.string().min(1)` and writes an `observations` row through
+    // PostgresObservationRepository.
+    //
+    // It previously mapped `content` onto `narrative` and added `type`, citing
+    // #2684 / CreateMemoryItemSchema / `memory_items`. That is the contract of
+    // the OTHER /v1/memories — ServerV1Routes, the SQLite route mounted by
+    // worker-service — which this client never talks to: the `worker` runtime
+    // returns before a ServerClient is built. `memory_items` does not exist in
+    // the server database at all.
+    //
+    // Observed on a live `server` runtime: every MCP `observation_add`
+    // returned 400 ValidationError "path":["content"], so the direct-write
+    // surface was unusable rather than merely untested.
+    const content = input.content;
+    const kind = input.kind ?? 'manual';
+    const metadataTitle = typeof input.metadata?.title === 'string' ? input.metadata.title : undefined;
     return {
       projectId: input.projectId,
-      kind: input.kind ?? 'manual',
-      content: input.content,
+      kind,
+      content,
+      ...(metadataTitle ? { title: metadataTitle } : {}),
       ...(input.serverSessionId !== undefined ? { serverSessionId: input.serverSessionId } : {}),
+      // Forward the in-session identifiers so the server can resolve the
+      // server_sessions row itself; without these the memory lands unlinked.
+      ...(input.contentSessionId !== undefined ? { contentSessionId: input.contentSessionId } : {}),
+      ...(input.platformSource !== undefined ? { platformSource: input.platformSource } : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
     };
   }
 
-  // `query` is optional here so `contextObservations` (SessionStart's
-  // query-less "recent" case) can share this builder with
-  // `searchObservations` (whose own request type still requires `query`,
-  // so that caller is unaffected). See ServerContextObservationsRequest.
   buildSearchPayload(
-    input: { projectId: string; query?: string; limit?: number; platformSource?: string | null },
+    input: { projectId: string; query: string; limit?: number; platformSource?: string | null },
   ): Record<string, unknown> {
     return {
       projectId: input.projectId,
-      ...(input.query !== undefined && input.query.length > 0 ? { query: input.query } : {}),
+      query: input.query,
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
       ...(input.platformSource !== undefined ? { platformSource: normalizePlatformSourceField(input.platformSource) } : {}),
     };
@@ -395,7 +436,9 @@ export class ServerClient {
       ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
       ...(input.agentType !== undefined ? { agentType: input.agentType } : {}),
       ...(input.platformSource !== undefined ? { platformSource: normalizePlatformSourceField(input.platformSource) } : {}),
-      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+      // The prompt rides in metadata. Apply the hook's redaction settings
+      // before transport as well as removing explicitly private sections.
+      ...(input.metadata !== undefined ? { metadata: redactJsonStrings(stripMemoryTagsFromJsonStrings(input.metadata)) } : {}),
     };
   }
 
@@ -409,7 +452,10 @@ export class ServerClient {
       ...(input.contentSessionId !== undefined ? { contentSessionId: input.contentSessionId } : {}),
       ...(input.memorySessionId !== undefined ? { memorySessionId: input.memorySessionId } : {}),
       ...(input.platformSource !== undefined ? { platformSource: normalizePlatformSourceField(input.platformSource) } : {}),
-      ...(input.payload !== undefined ? { payload: input.payload } : {}),
+      // Every server-bound event (tool use, file edit, assistant message, MCP
+      // record_event) passes here: <private> sections never leave the hook,
+      // the same rule worker ingest applies before storing tool data.
+      ...(input.payload !== undefined ? { payload: redactJsonStrings(stripMemoryTagsFromJsonStrings(input.payload)) } : {}),
     };
   }
 
@@ -417,6 +463,7 @@ export class ServerClient {
     method: 'GET' | 'POST',
     path: string,
     body?: unknown,
+    options: ServerRequestOptions = {},
   ): Promise<T> {
     if (!this.apiKey || !this.apiKey.trim()) {
       throw new ServerClientError(
@@ -437,17 +484,22 @@ export class ServerClient {
       init.body = JSON.stringify(body);
     }
 
-    let response: Response;
-    try {
-      response = await fetchWithTimeout(url, init, this.timeoutMs);
-    } catch (error: unknown) {
+    const transportFailure = (error: unknown): ServerClientError => {
       const message = error instanceof Error ? error.message : String(error);
-      const isTimeout = /timed out|timeout/i.test(message);
-      throw new ServerClientError(
+      const isTimeout = /timed out|timeout/i.test(message)
+        || (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError'));
+      return new ServerClientError(
         isTimeout ? 'timeout' : 'transport',
         `Server ${method} ${path} failed: ${message}`,
         { cause: error },
       );
+    };
+    let response: Response;
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    try {
+      response = await fetchWithTimeout(url, init, timeoutMs);
+    } catch (error: unknown) {
+      throw transportFailure(error);
     }
 
     if (!response.ok) {
@@ -459,7 +511,12 @@ export class ServerClient {
       );
     }
 
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error: unknown) {
+      throw transportFailure(error);
+    }
     if (!text || text.length === 0) {
       // Endpoints we call always return JSON; a body-less success is unusual
       // but not fatal — return undefined-shaped object.
@@ -492,5 +549,5 @@ function normalizePlatformSourceField(value: string | null): string | null {
 
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}…`;
+  return `${retainTextHeadTail(text, max, 0).head}…`;
 }

@@ -1,12 +1,13 @@
 import * as fs from "fs/promises";
 import * as path from "path";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import * as os from "os";
 import { SettingsDefaultsManager } from "../../src/shared/SettingsDefaultsManager.js";
-import { USER_SETTINGS_PATH } from "../../src/shared/paths.js";
+import { DATA_DIR, USER_SETTINGS_PATH } from "../../src/shared/paths.js";
+import { formatHostForUrl } from "../../src/shared/worker-url.js";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export interface SystemDiagnostics {
   versions: {
@@ -110,7 +111,7 @@ async function getOsVersion(): Promise<string> {
 
 async function checkWorkerHealth(host: string, port: number): Promise<any> {
   try {
-    const response = await fetch(`http://${host}:${port}/api/health`, {
+    const response = await fetch(`http://${formatHostForUrl(host)}:${port}/api/health`, {
       signal: AbortSignal.timeout(2000),
     });
     return await response.json();
@@ -121,7 +122,7 @@ async function checkWorkerHealth(host: string, port: number): Promise<any> {
 
 async function getWorkerStats(host: string, port: number): Promise<any> {
   try {
-    const response = await fetch(`http://${host}:${port}/api/stats`, {
+    const response = await fetch(`http://${formatHostForUrl(host)}:${port}/api/stats`, {
       signal: AbortSignal.timeout(2000),
     });
     return await response.json();
@@ -175,6 +176,21 @@ async function getDatabaseInfo(
   }
 }
 
+const TABLE_COUNTS_QUERY =
+  "SELECT " +
+  "(SELECT COUNT(*) FROM observations) AS observations, " +
+  "(SELECT COUNT(*) FROM sessions) AS sessions, " +
+  "(SELECT COUNT(*) FROM session_summaries) AS summaries;";
+
+/**
+ * The sqlite3 argv for the table counts. The database path is one argv entry,
+ * so a data directory containing quotes or shell metacharacters can neither
+ * break the command nor be interpreted by a shell.
+ */
+export function sqliteCountsInvocation(dbPath: string): { file: string; args: string[] } {
+  return { file: "sqlite3", args: [dbPath, TABLE_COUNTS_QUERY] };
+}
+
 async function getTableCounts(
   dataDir: string
 ): Promise<{ observations: number; sessions: number; summaries: number } | undefined> {
@@ -182,13 +198,8 @@ async function getTableCounts(
     const dbPath = path.join(dataDir, "claude-mem.db");
     await fs.stat(dbPath);
 
-    const query =
-      "SELECT " +
-      "(SELECT COUNT(*) FROM observations) AS observations, " +
-      "(SELECT COUNT(*) FROM sessions) AS sessions, " +
-      "(SELECT COUNT(*) FROM session_summaries) AS summaries;";
-
-    const { stdout } = await execAsync(`sqlite3 "${dbPath}" "${query}"`);
+    const invocation = sqliteCountsInvocation(dbPath);
+    const { stdout } = await execFileAsync(invocation.file, invocation.args);
     const parts = stdout.trim().split("|");
     if (parts.length === 3) {
       return {
@@ -207,7 +218,9 @@ export async function collectDiagnostics(
   options: { includeLogs?: boolean } = {}
 ): Promise<SystemDiagnostics> {
   const homeDir = os.homedir();
-  const dataDir = path.join(homeDir, ".claude-mem");
+  // The worker's own data directory (CLAUDE_MEM_DATA_DIR from the environment
+  // or settings), the same directory USER_SETTINGS_PATH points into.
+  const dataDir = DATA_DIR;
   const pluginPath = path.join(
     homeDir,
     ".claude",
@@ -247,7 +260,9 @@ export async function collectDiagnostics(
 
   const pidInfo = await readPidFile(dataDir);
   const workerSettings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-  const workerHost = process.env.CLAUDE_MEM_WORKER_HOST || workerSettings.CLAUDE_MEM_WORKER_HOST;
+  // loadFromFile already applies env overrides and normalizes 'localhost' to
+  // 127.0.0.1 (#2992); a raw process.env read here would bypass both.
+  const workerHost = workerSettings.CLAUDE_MEM_WORKER_HOST;
   const configuredWorkerPort = process.env.CLAUDE_MEM_WORKER_PORT || workerSettings.CLAUDE_MEM_WORKER_PORT;
   const workerPort = typeof pidInfo?.port === "number"
     ? pidInfo.port
@@ -273,7 +288,7 @@ export async function collectDiagnostics(
 
   if (options.includeLogs !== false) {
     const today = new Date().toISOString().split("T")[0];
-    const workerLogPath = path.join(dataDir, "logs", `worker-${today}.log`);
+    const workerLogPath = path.join(dataDir, "logs", `claude-mem-${today}.log`);
     const silentLogPath = path.join(dataDir, "silent.log");
 
     [workerLog, silentLog] = await Promise.all([

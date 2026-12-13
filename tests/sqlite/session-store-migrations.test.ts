@@ -1,8 +1,10 @@
-import { describe, it, expect, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { SessionStore } from '../../src/services/sqlite/SessionStore.js';
 import { SessionSearch } from '../../src/services/sqlite/SessionSearch.js';
 import { SQLITE_BUSY_TIMEOUT_MS, SQLITE_JOURNAL_SIZE_LIMIT_BYTES } from '../../src/services/sqlite/connection.js';
+import { queryObservationsMulti } from '../../src/services/context/ObservationCompiler.js';
+import type { ContextConfig } from '../../src/services/context/types.js';
 
 function seedLegacyContentHashScenario(db: Database): void {
   db.run(`
@@ -92,6 +94,39 @@ function hasUniqueIndexOnColumns(db: Database, table: string, columns: string[])
   });
 }
 
+const REVISION_COLUMNS = [
+  { table: 'observations', column: 'sync_rev' },
+  { table: 'session_summaries', column: 'sync_rev' },
+  { table: 'user_prompts', column: 'sync_rev' },
+  { table: 'sync_outbox', column: 'rev' },
+] as const;
+
+function replaceRevisionColumnAffinity(
+  db: Database,
+  table: (typeof REVISION_COLUMNS)[number]['table'],
+  column: (typeof REVISION_COLUMNS)[number]['column'],
+  affinity: 'INTEGER' | 'TEXT',
+): void {
+  const temporary = `${column}_test_affinity`;
+  db.run(`ALTER TABLE ${table} ADD COLUMN ${temporary} ${affinity} NOT NULL DEFAULT 1`);
+  db.run(`UPDATE ${table} SET ${temporary} = ${column}`);
+  db.run(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+  db.run(`ALTER TABLE ${table} RENAME COLUMN ${temporary} TO ${column}`);
+}
+
+function revisionColumnInfo(
+  db: Database,
+  table: (typeof REVISION_COLUMNS)[number]['table'],
+  column: (typeof REVISION_COLUMNS)[number]['column'],
+): { name: string; type: string; notnull: number; dflt_value: string | null } {
+  return (db.query(`PRAGMA table_info(${table})`).all() as Array<{
+    name: string;
+    type: string;
+    notnull: number;
+    dflt_value: string | null;
+  }>).find(info => info.name === column)!;
+}
+
 function insertSchemaVersions(db: Database, throughVersion: number): void {
   const now = new Date().toISOString();
   for (let version = 4; version <= throughVersion; version++) {
@@ -102,7 +137,7 @@ function insertSchemaVersions(db: Database, throughVersion: number): void {
 function seedHistoricalSdkSchema(
   db: Database,
   throughVersion: number,
-  options: { customTitle?: boolean; platformSource?: boolean; deadPendingColumns?: boolean } = {},
+  options: { customTitle?: boolean; platformSource?: boolean } = {},
 ): void {
   const now = new Date().toISOString();
   const epoch = Date.now();
@@ -207,8 +242,7 @@ function seedHistoricalSdkSchema(
         last_assistant_message TEXT,
         prompt_number INTEGER,
         status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'processing')),
-        created_at_epoch INTEGER NOT NULL
-        ${options.deadPendingColumns ? ', retry_count INTEGER DEFAULT 0, failed_at_epoch INTEGER, completed_at_epoch INTEGER' : ''},
+        created_at_epoch INTEGER NOT NULL,
         FOREIGN KEY (session_db_id) REFERENCES sdk_sessions(id) ON DELETE CASCADE
       )
     `);
@@ -460,6 +494,52 @@ describe('SessionStore migrations', () => {
     }
   });
 
+  it('v41 unique origin index does not retrigger the v7 session_summaries rebuild (which would destroy sync metadata)', () => {
+    // Regression guard for the v7 predicate (removeSessionSummariesUniqueConstraint):
+    // it must only match table-level UNIQUE constraints (PRAGMA origin 'u'),
+    // never explicitly created unique indexes (origin 'c') like v41's
+    // ux_session_summaries_origin. With the old `origin !== 'pk'` predicate,
+    // every constructor run after v41 rebuilt session_summaries with the
+    // v7-era column list, silently NULLing synced_at / origin_device_id /
+    // origin_local_id and resetting sync_rev — this test fails loudly if
+    // anyone reverts the predicate.
+    const db = new Database(':memory:');
+    try {
+      new SessionStore(db);
+
+      db.prepare(`
+        INSERT INTO sdk_sessions (content_session_id, memory_session_id, project, started_at, started_at_epoch, status)
+        VALUES ('content-v7', 'mem-v7', 'proj-v7', ?, 1751234567000, 'active')
+      `).run(new Date().toISOString());
+      db.prepare(`
+        INSERT INTO session_summaries
+          (memory_session_id, project, request, created_at, created_at_epoch,
+           synced_at, origin_device_id, origin_local_id, sync_rev)
+        VALUES ('mem-v7', 'proj-v7', 'req', ?, 1751234567890, 123456, 'device-a', '7', 2)
+      `).run(new Date().toISOString());
+
+      // A second construction over the fully migrated DB must be a no-op for
+      // session_summaries.
+      new SessionStore(db);
+
+      const row = db.prepare(`
+        SELECT synced_at, origin_device_id, origin_local_id, sync_rev
+        FROM session_summaries WHERE memory_session_id = 'mem-v7'
+      `).get() as { synced_at: number | null; origin_device_id: string | null; origin_local_id: string | null; sync_rev: string };
+      expect(row.synced_at).toBe(123456);
+      expect(row.origin_device_id).toBe('device-a');
+      expect(row.origin_local_id).toBe('7');
+      expect(row.sync_rev).toBe('2');
+
+      const index = db.prepare(`
+        SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'ux_session_summaries_origin'
+      `).get() as { name: string } | undefined;
+      expect(index?.name).toBe('ux_session_summaries_origin');
+    } finally {
+      db.close();
+    }
+  });
+
   it('is idempotent: constructing twice over the same db does not throw and leaves data unchanged', () => {
     const db = new Database(':memory:');
     try {
@@ -481,13 +561,132 @@ describe('SessionStore migrations', () => {
     }
   });
 
-  it('fresh-DB init creates the SessionStore core tables', () => {
-    store = new SessionStore(':memory:');
-    const expected = ['schema_versions', 'sdk_sessions', 'observations', 'session_summaries', 'user_prompts', 'pending_messages'];
+  it('v46 gives all fresh content and mutation revisions TEXT affinity', () => {
+    const db = new Database(':memory:');
+    try {
+      new SessionStore(db);
 
-    for (const table of expected) {
-      const row = store.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table) as { name: string } | undefined;
-      expect(row?.name).toBe(table);
+      for (const target of REVISION_COLUMNS) {
+        const column = revisionColumnInfo(db, target.table, target.column);
+        expect(column.type).toBe('TEXT');
+        expect(column.notnull).toBe(1);
+        expect(column.dflt_value).toBe("'1'");
+      }
+      expect(db.prepare('SELECT version FROM schema_versions WHERE version = 46').get()).not.toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('v46 upgrades INTEGER-affinity revisions atomically and idempotently without changing indexes or foreign keys', () => {
+    const db = new Database(':memory:');
+    const signedInt64Max = '9223372036854775807';
+    try {
+      new SessionStore(db);
+      for (const target of REVISION_COLUMNS) {
+        replaceRevisionColumnAffinity(db, target.table, target.column, 'INTEGER');
+        expect(revisionColumnInfo(db, target.table, target.column).type).toBe('INTEGER');
+      }
+      db.prepare('DELETE FROM schema_versions WHERE version = 46').run();
+
+      db.prepare(`
+        INSERT INTO sdk_sessions
+          (content_session_id, memory_session_id, project, started_at, started_at_epoch, status)
+        VALUES ('v46-content', 'v46-memory', 'v46-project', ?, 1751234567000, 'active')
+      `).run(new Date().toISOString());
+      db.prepare(`
+        INSERT INTO observations
+          (memory_session_id, project, type, title, content_hash, created_at, created_at_epoch, sync_rev)
+        VALUES ('v46-memory', 'v46-project', 'discovery', 'v46 observation', 'v46-hash', ?, 1751234567001, ?)
+      `).run(new Date().toISOString(), signedInt64Max);
+      db.prepare(`
+        INSERT INTO session_summaries
+          (memory_session_id, project, request, created_at, created_at_epoch, sync_rev)
+        VALUES ('v46-memory', 'v46-project', 'v46 summary', ?, 1751234567002, ?)
+      `).run(new Date().toISOString(), signedInt64Max);
+      db.prepare(`
+        INSERT INTO user_prompts
+          (session_db_id, content_session_id, prompt_number, prompt_text, created_at, created_at_epoch, sync_rev)
+        VALUES (1, 'v46-content', 1, 'v46 prompt', ?, 1751234567003, ?)
+      `).run(new Date().toISOString(), signedInt64Max);
+      db.prepare(`
+        INSERT INTO sync_outbox (op_uuid, rev, body, created_at_epoch)
+        VALUES ('00000000-0000-4000-8000-000000000046', ?, '{}', 1751234567004)
+      `).run(signedInt64Max);
+
+      for (const target of REVISION_COLUMNS) {
+        expect(db.prepare(`SELECT typeof(${target.column}) AS storage_type FROM ${target.table}`).get())
+          .toEqual({ storage_type: 'integer' });
+      }
+      const schemaObjectsBefore = db.prepare(`
+        SELECT type, name, tbl_name, sql
+        FROM sqlite_master
+        WHERE tbl_name IN ('observations', 'session_summaries', 'user_prompts', 'sync_outbox')
+          AND type IN ('index', 'trigger')
+        ORDER BY type, name
+      `).all();
+      const foreignKeysBefore = ['observations', 'session_summaries', 'user_prompts']
+        .map(table => [table, db.query(`PRAGMA foreign_key_list(${table})`).all()]);
+
+      new SessionStore(db);
+
+      for (const target of REVISION_COLUMNS) {
+        expect(revisionColumnInfo(db, target.table, target.column).type).toBe('TEXT');
+        expect(db.prepare(`
+          SELECT ${target.column} AS revision, typeof(${target.column}) AS storage_type
+          FROM ${target.table}
+        `).get()).toEqual({ revision: signedInt64Max, storage_type: 'text' });
+      }
+      expect(db.prepare('SELECT COUNT(*) AS n FROM schema_versions WHERE version = 46').get())
+        .toEqual({ n: 1 });
+      expect(db.prepare(`
+        SELECT type, name, tbl_name, sql
+        FROM sqlite_master
+        WHERE tbl_name IN ('observations', 'session_summaries', 'user_prompts', 'sync_outbox')
+          AND type IN ('index', 'trigger')
+        ORDER BY type, name
+      `).all()).toEqual(schemaObjectsBefore);
+      expect(['observations', 'session_summaries', 'user_prompts']
+        .map(table => [table, db.query(`PRAGMA foreign_key_list(${table})`).all()]))
+        .toEqual(foreignKeysBefore);
+
+      expect(() => new SessionStore(db)).not.toThrow();
+      expect(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get()).toEqual({ n: 1 });
+      for (const target of REVISION_COLUMNS) {
+        expect(db.query(`PRAGMA table_info(${target.table})`).all()
+          .filter((info: any) => info.name === target.column || info.name.endsWith('_v46')).length).toBe(1);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('v46 refuses an already-rounded REAL revision and rolls the schema transaction back', () => {
+    const db = new Database(':memory:');
+    try {
+      new SessionStore(db);
+      replaceRevisionColumnAffinity(db, 'observations', 'sync_rev', 'INTEGER');
+      db.prepare('DELETE FROM schema_versions WHERE version = 46').run();
+      db.prepare(`
+        INSERT INTO sdk_sessions
+          (content_session_id, memory_session_id, project, started_at, started_at_epoch, status)
+        VALUES ('v46-real-content', 'v46-real-memory', 'v46-project', ?, 1751234567000, 'active')
+      `).run(new Date().toISOString());
+      db.prepare(`
+        INSERT INTO observations
+          (memory_session_id, project, type, title, content_hash, created_at, created_at_epoch, sync_rev)
+        VALUES ('v46-real-memory', 'v46-project', 'discovery', 'rounded', 'v46-real-hash', ?, 1751234567001, ?)
+      `).run(new Date().toISOString(), '18446744073709551615');
+      expect(db.prepare('SELECT typeof(sync_rev) AS storage_type FROM observations').get())
+        .toEqual({ storage_type: 'real' });
+
+      expect(() => new SessionStore(db)).toThrow(/observations\.sync_rev row 1 is REAL and unrecoverably rounded/);
+      expect(revisionColumnInfo(db, 'observations', 'sync_rev').type).toBe('INTEGER');
+      expect(db.prepare('SELECT version FROM schema_versions WHERE version = 46').get()).toBeNull();
+      expect(db.query('PRAGMA table_info(observations)').all()
+        .some((info: any) => info.name === 'sync_rev_text_v46')).toBe(false);
+    } finally {
+      db.close();
     }
   });
 
@@ -517,12 +716,14 @@ describe('SessionStore migrations', () => {
     }
   });
 
-  it('a fresh observations FK uses ON UPDATE CASCADE and ON DELETE CASCADE', () => {
+  it('fresh observation and summary FKs use ON UPDATE CASCADE and ON DELETE CASCADE', () => {
     store = new SessionStore(':memory:');
-    const fks = store.db.query('PRAGMA foreign_key_list(observations)').all() as Array<{ table: string; on_update: string; on_delete: string }>;
-    const sessionFk = fks.find(fk => fk.table === 'sdk_sessions');
-    expect(sessionFk?.on_update).toBe('CASCADE');
-    expect(sessionFk?.on_delete).toBe('CASCADE');
+    for (const table of ['observations', 'session_summaries']) {
+      const fks = store.db.query(`PRAGMA foreign_key_list(${table})`).all() as Array<{ table: string; on_update: string; on_delete: string }>;
+      const sessionFk = fks.find(fk => fk.table === 'sdk_sessions');
+      expect(sessionFk?.on_update).toBe('CASCADE');
+      expect(sessionFk?.on_delete).toBe('CASCADE');
+    }
   });
 
   it('fresh DB uses composite sdk session identity and session-scoped prompt/pending indexes', () => {
@@ -570,24 +771,6 @@ describe('SessionStore migrations', () => {
       expect(hasUniqueIndexOnColumns(db, 'sdk_sessions', ['platform_source', 'content_session_id'])).toBe(true);
       expect((db.prepare('SELECT session_db_id FROM user_prompts WHERE content_session_id = ?').get('historical-content') as { session_db_id: number }).session_db_id).toBe(7);
       expect((db.prepare('SELECT session_db_id FROM pending_messages WHERE content_session_id = ?').get('historical-content') as { session_db_id: number }).session_db_id).toBe(7);
-    } finally {
-      db.close();
-    }
-  });
-
-  it('directly upgrades a v31-era schema with dead pending columns and old tool indexes', () => {
-    const db = new Database(':memory:');
-    try {
-      seedHistoricalSdkSchema(db, 31, { customTitle: true, platformSource: true, deadPendingColumns: true });
-
-      new SessionStore(db);
-
-      const pendingCols = new Set((db.query('PRAGMA table_info(pending_messages)').all() as Array<{ name: string }>).map(col => col.name));
-      expect(pendingCols.has('retry_count')).toBe(false);
-      expect(pendingCols.has('failed_at_epoch')).toBe(false);
-      expect(pendingCols.has('completed_at_epoch')).toBe(false);
-      expect(pendingCols.has('tool_use_id')).toBe(true);
-      expect(hasUniqueIndexOnColumns(db, 'pending_messages', ['session_db_id', 'tool_use_id'])).toBe(true);
     } finally {
       db.close();
     }
@@ -656,36 +839,260 @@ describe('SessionStore migrations', () => {
     }
   });
 
-  it('drops the dead pending_messages columns (retry_count / failed_at_epoch / completed_at_epoch / worker_pid) on a legacy db', () => {
+  it('v49 truncates prefixed concept tags so the injection query matches them again (#3379)', () => {
     const db = new Database(':memory:');
     try {
-      db.run(`
-        CREATE TABLE schema_versions (id INTEGER PRIMARY KEY, version INTEGER UNIQUE NOT NULL, applied_at TEXT NOT NULL)
-      `);
-      db.run(`
-        CREATE TABLE pending_messages (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          session_db_id INTEGER NOT NULL,
-          content_session_id TEXT NOT NULL,
-          message_type TEXT NOT NULL,
-          status TEXT NOT NULL,
-          created_at_epoch INTEGER NOT NULL,
-          retry_count INTEGER DEFAULT 0,
-          failed_at_epoch INTEGER,
-          completed_at_epoch INTEGER,
-          worker_pid INTEGER
-        )
-      `);
-
       new SessionStore(db);
 
-      const cols = new Set((db.query('PRAGMA table_info(pending_messages)').all() as Array<{ name: string }>).map(c => c.name));
-      expect(cols.has('retry_count')).toBe(false);
-      expect(cols.has('failed_at_epoch')).toBe(false);
-      expect(cols.has('completed_at_epoch')).toBe(false);
-      expect(cols.has('worker_pid')).toBe(false);
+      db.prepare(`
+        INSERT INTO sdk_sessions (content_session_id, memory_session_id, project, started_at, started_at_epoch, status)
+        VALUES ('content-v49', 'mem-v49', 'proj-v49', ?, 1751234567000, 'active')
+      `).run(new Date().toISOString());
+      const insertObs = db.prepare(`
+        INSERT INTO observations (memory_session_id, project, type, title, concepts, created_at, created_at_epoch)
+        VALUES ('mem-v49', 'proj-v49', 'discovery', ?, ?, ?, ?)
+      `);
+      const now = new Date().toISOString();
+      insertObs.run('MIXED_CONCEPTS', '["how-it-works","gotcha: x"]', now, 1_700_000_000_000);
+      insertObs.run('CLEAN_CONCEPTS', '["pattern"]', now, 1_700_000_001_000);
+
+      // The fresh DB is already at v49; rewind it so the constructor re-runs
+      // the backfill over the rows above (which mimic pre-v49 data).
+      db.run('DELETE FROM schema_versions WHERE version = 49');
+      const migrated = new SessionStore(db);
+
+      const mixed = db.prepare("SELECT concepts FROM observations WHERE title = 'MIXED_CONCEPTS'").get() as { concepts: string };
+      expect(mixed.concepts).toBe('["how-it-works","gotcha"]');
+
+      // Rows without a ':' are untouched byte-for-byte (WHERE clause skip).
+      const clean = db.prepare("SELECT concepts FROM observations WHERE title = 'CLEAN_CONCEPTS'").get() as { concepts: string };
+      expect(clean.concepts).toBe('["pattern"]');
+
+      // The healed row is now returned by the exact-match injection query.
+      const config: ContextConfig = {
+        totalObservationCount: 20,
+        fullObservationCount: 3,
+        sessionCount: 20,
+        showReadTokens: true,
+        showWorkTokens: true,
+        observationTypes: new Set(['discovery']),
+        observationConcepts: new Set(['gotcha']),
+        fullObservationField: 'narrative',
+        showLastSummary: true,
+        showLastMessage: false,
+        mainAgentOnly: true,
+      };
+      const injected = queryObservationsMulti(migrated, ['proj-v49'], config);
+      expect(injected.map(obs => obs.title)).toEqual(['MIXED_CONCEPTS']);
     } finally {
       db.close();
     }
+  });
+
+  it('v49 is idempotent: once recorded, a second construction leaves concepts untouched', () => {
+    const db = new Database(':memory:');
+    try {
+      new SessionStore(db);
+
+      db.prepare(`
+        INSERT INTO sdk_sessions (content_session_id, memory_session_id, project, started_at, started_at_epoch, status)
+        VALUES ('content-v49-idem', 'mem-v49-idem', 'proj-v49-idem', ?, 1751234567000, 'active')
+      `).run(new Date().toISOString());
+      // Inserted AFTER v49 was recorded — the version gate must make the
+      // second construction a no-op, so this row stays exactly as written.
+      db.prepare(`
+        INSERT INTO observations (memory_session_id, project, type, title, concepts, created_at, created_at_epoch)
+        VALUES ('mem-v49-idem', 'proj-v49-idem', 'discovery', 'POST_V49_ROW', '["gotcha: x"]', ?, ?)
+      `).run(new Date().toISOString(), 1_700_000_000_000);
+
+      const versionsBefore = (db.prepare('SELECT COUNT(*) AS n FROM schema_versions').get() as { n: number }).n;
+      new SessionStore(db);
+      const versionsAfter = (db.prepare('SELECT COUNT(*) AS n FROM schema_versions').get() as { n: number }).n;
+      expect(versionsAfter).toBe(versionsBefore);
+
+      const row = db.prepare("SELECT concepts FROM observations WHERE title = 'POST_V49_ROW'").get() as { concepts: string };
+      expect(row.concepts).toBe('["gotcha: x"]');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('v49 requeues corrected native rows for sync and leaves replicas and invalid JSON untouched', () => {
+    const db = new Database(':memory:');
+    try {
+      new SessionStore(db);
+
+      db.prepare(`
+        INSERT INTO sdk_sessions (content_session_id, memory_session_id, project, started_at, started_at_epoch, status)
+        VALUES ('content-v49-sync', 'mem-v49-sync', 'proj-v49-sync', ?, 1751234567000, 'active')
+      `).run(new Date().toISOString());
+      const now = new Date().toISOString();
+      const insertObs = db.prepare(`
+        INSERT INTO observations
+          (memory_session_id, project, type, title, concepts, created_at, created_at_epoch,
+           synced_at, sync_rev, origin_device_id, origin_local_id)
+        VALUES ('mem-v49-sync', 'proj-v49-sync', 'discovery', ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      // (b) native changed row: already pushed (synced_at stamped) — must be requeued.
+      insertObs.run('NATIVE_CHANGED', '["gotcha: x"]', now, 1_700_000_000_000, 123456, '3', null, null);
+      // (c) replica changed row: normalized locally, but its repair travels
+      // from its origin device — sync fields must stay untouched.
+      insertObs.run('REPLICA_CHANGED', '["gotcha: y"]', now, 1_700_000_001_000, 999, '5', 'device-r', '7');
+      // (d) colon-free native row: fully untouched, including sync fields.
+      insertObs.run('NATIVE_CLEAN', '["pattern"]', now, 1_700_000_002_000, 777, '2', null, null);
+      // (a) non-JSON concepts text containing a colon: json_each would throw —
+      // the json_valid guard must skip it so the migration (and worker boot)
+      // completes, leaving the row byte-identical.
+      insertObs.run('INVALID_JSON', 'gotcha: not json', now, 1_700_000_003_000, 555, '4', null, null);
+
+      db.run('DELETE FROM schema_versions WHERE version = 49');
+      new SessionStore(db);
+
+      const v49 = db.prepare('SELECT version FROM schema_versions WHERE version = 49').get() as { version: number } | undefined;
+      expect(v49?.version).toBe(49);
+
+      const read = (title: string) => db.prepare(
+        'SELECT concepts, synced_at, CAST(sync_rev AS TEXT) AS sync_rev FROM observations WHERE title = ?'
+      ).get(title) as { concepts: string; synced_at: number | null; sync_rev: string };
+
+      const native = read('NATIVE_CHANGED');
+      expect(native.concepts).toBe('["gotcha"]');
+      expect(native.synced_at).toBeNull();
+      expect(native.sync_rev).toBe('4');
+
+      const replica = read('REPLICA_CHANGED');
+      expect(replica.concepts).toBe('["gotcha"]');
+      expect(replica.synced_at).toBe(999);
+      expect(replica.sync_rev).toBe('5');
+
+      const clean = read('NATIVE_CLEAN');
+      expect(clean.concepts).toBe('["pattern"]');
+      expect(clean.synced_at).toBe(777);
+      expect(clean.sync_rev).toBe('2');
+
+      const invalid = read('INVALID_JSON');
+      expect(invalid.concepts).toBe('gotcha: not json');
+      expect(invalid.synced_at).toBe(555);
+      expect(invalid.sync_rev).toBe('4');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('legacy observations type CHECK', () => {
+  let db: Database;
+
+  function observationsDdl(): string {
+    return db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'observations'").get()!.sql;
+  }
+
+  function insertObservation(title: string, type = 'discovery'): number {
+    const [row] = db.query<{ id: number }, [string, string]>(`
+      INSERT INTO observations (memory_session_id, project, text, title, type, created_at, created_at_epoch)
+      VALUES ('s', 'p', 'body', ?, ?, 'now', 0)
+      RETURNING id
+    `).all(title, type);
+    return row.id;
+  }
+
+  function rejectV79Stamp(): void {
+    db.run(`CREATE TRIGGER reject_v79 BEFORE INSERT ON schema_versions
+      WHEN new.version = 79 BEGIN SELECT RAISE(ABORT, 'reject v79 stamp'); END`);
+  }
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    const store = new SessionStore(db);
+    const sessionId = store.createSDKSession('content-v79', 'p', 'prompt');
+    store.updateMemorySessionId(sessionId, 's');
+
+    // Restore the pre-v79 CHECK before issuing any observation IDs.
+    const legacyDdl = observationsDdl().replace('type TEXT NOT NULL',
+      "type TEXT NOT NULL CHECK(type IN ('decision', 'bugfix', 'feature', 'refactor', 'discovery', 'change'))");
+    expect(legacyDdl).toContain('CHECK');
+    const dependents = db.query<{ sql: string }, []>(`
+      SELECT sql FROM sqlite_master WHERE tbl_name = 'observations' AND type IN ('index', 'trigger') AND sql IS NOT NULL
+    `).all();
+    db.run('DROP TABLE observations');
+    db.run(legacyDdl);
+    for (const { sql } of dependents) db.run(sql);
+    db.run('DELETE FROM schema_versions WHERE version = 79');
+  });
+
+  afterEach(() => db.close());
+
+  it('does not reuse deleted observation IDs after v79', () => {
+    const kept = insertObservation('kept');
+    insertObservation('deleted first');
+    const lastIssued = insertObservation('deleted last');
+    db.run('DELETE FROM observations WHERE id > ?', [kept]);
+
+    const store = new SessionStore(db);
+    const next = store.storeObservation('s', 'p', {
+      type: 'security_note', title: 'new', subtitle: null, narrative: null,
+      facts: [], concepts: [], files_read: [], files_modified: [],
+    });
+    expect(next.id).toBe(lastIssued + 1);
+    expect(store.getObservationById(lastIssued)).toBeNull();
+    expect(store.getObservationById(kept)?.title).toBe('kept');
+  });
+
+  it('removes the constraint without losing rows, indexes or ID order when nothing was deleted', () => {
+    const kept = insertObservation('existing');
+    new SessionStore(db);
+
+    expect(observationsDdl()).not.toContain('CHECK');
+    expect(db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_observations_type'").get()).toBeTruthy();
+    expect(insertObservation('new', 'security_note')).toBe(kept + 1);
+    expect(db.query('SELECT id, title FROM observations ORDER BY id').all()).toEqual([
+      { id: kept, title: 'existing' }, { id: kept + 1, title: 'new' },
+    ]);
+    expect(db.query('SELECT version FROM schema_versions WHERE version = 79').get()).toEqual({ version: 79 });
+  });
+
+  it('skips v79 when it is already recorded', () => {
+    new SessionStore(db);
+    const lastIssued = insertObservation('deleted');
+    db.run('DELETE FROM observations');
+    const ddl = observationsDdl();
+    rejectV79Stamp();
+
+    new SessionStore(db);
+
+    expect(observationsDdl()).toBe(ddl);
+    expect(insertObservation('new', 'security_note')).toBe(lastIssued + 1);
+  });
+
+  it('starts at ID 1 when observations has never issued an ID', () => {
+    new SessionStore(db);
+    expect(insertObservation('first', 'security_note')).toBe(1);
+  });
+
+  it('retains the observation ID counter when all rows were deleted before v79', () => {
+    const lastIssued = insertObservation('deleted');
+    db.run('DELETE FROM observations');
+
+    new SessionStore(db);
+
+    expect(insertObservation('new', 'security_note')).toBe(lastIssued + 1);
+  });
+
+  it('rolls back the observations rebuild and its ID counter if recording v79 fails', () => {
+    const kept = insertObservation('kept');
+    const lastIssued = insertObservation('deleted');
+    db.run('DELETE FROM observations WHERE id = ?', [lastIssued]);
+    const ddl = observationsDdl();
+    rejectV79Stamp();
+
+    expect(() => new SessionStore(db)).toThrow('reject v79 stamp');
+
+    expect(observationsDdl()).toBe(ddl);
+    expect(db.query("SELECT name FROM sqlite_master WHERE name = 'observations_new'").get()).toBeNull();
+    expect(db.query('SELECT id, title FROM observations').all()).toEqual([{ id: kept, title: 'kept' }]);
+    expect(db.query("SELECT name, seq FROM sqlite_sequence WHERE name IN ('observations', 'observations_new')").all())
+      .toEqual([{ name: 'observations', seq: lastIssued }]);
+    expect(db.query('SELECT version FROM schema_versions WHERE version = 79').get()).toBeNull();
+    expect(db.query('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
   });
 });

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// POST /v1/context with `query` omitted: recency-ordered "recent context"
-// mode, added for SessionStart server-runtime support (plans/2026-07-13-
-// session-start-context-injection-server-mode.md, closes #2991). Postgres-
-// gated, mirrors the isolation pattern in data-deletion.test.ts /
-// pg-isolation.ts.
+// POST /v1/context with `query` omitted returns the project's most recent
+// observations: the read a session-start block needs (plan-24 step 4). The
+// platform and folder filters must apply in that mode exactly as they do to a
+// relevance read. Postgres-gated; isolation via tests/sdk/pg-isolation.ts.
 
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import pg from 'pg';
@@ -34,13 +33,77 @@ describe('POST /v1/context recency mode (no query)', () => {
   let storage: PostgresStorageRepositories;
   let server: Server;
   let port: number;
-  let readKey: string;
+  let apiKey: string;
   let teamId: string;
   let projectId: string;
+  let claudeSessionId: string;
   let spies: ReturnType<typeof spyOn>[] = [];
 
+  // Creates one observation and pins its created_at `minutesAgo` minutes in the
+  // past, so the expected recency order never depends on insert timing.
+  async function observation(input: {
+    content: string;
+    minutesAgo: number;
+    serverSessionId?: string;
+    folderProject?: string;
+  }): Promise<string> {
+    const created = await storage.observations.create({
+      projectId,
+      teamId,
+      kind: 'discovery',
+      content: input.content,
+      serverSessionId: input.serverSessionId ?? null,
+      metadata: input.folderProject ? { project: input.folderProject } : {},
+    });
+    await client.query(
+      `UPDATE observations SET created_at = now() - ($2::int * interval '1 minute') WHERE id = $1`,
+      [created.id, input.minutesAgo],
+    );
+    return created.id;
+  }
+
+  // An observation generated from one hook event, linked the way generation
+  // links it (observation_sources, source_type 'agent_event'). The event
+  // payload carries the hook's agentId/agentType, which is where the server
+  // records whether a subagent produced it.
+  async function observationFromEvent(input: {
+    content: string;
+    minutesAgo: number;
+    folderProject: string;
+    payload: Record<string, unknown>;
+  }): Promise<string> {
+    const event = await storage.agentEvents.create({
+      projectId,
+      teamId,
+      serverSessionId: claudeSessionId,
+      sourceAdapter: 'hook',
+      sourceEventId: `event-for-${input.content}`,
+      eventType: 'tool_use',
+      platformSource: 'claude',
+      payload: input.payload as never,
+      occurredAt: Date.now(),
+    });
+    const id = await observation({
+      content: input.content,
+      minutesAgo: input.minutesAgo,
+      serverSessionId: claudeSessionId,
+      folderProject: input.folderProject,
+    });
+    await storage.observationSources.addSource({
+      observationId: id,
+      projectId,
+      teamId,
+      sourceType: 'agent_event',
+      sourceId: event.id,
+      agentEventId: event.id,
+    });
+    return id;
+  }
+
   beforeEach(async () => {
-    spies = ['info', 'warn', 'error', 'debug'].map((m) => spyOn(logger, m as 'info').mockImplementation(() => {}));
+    spies = (['info', 'warn', 'error', 'debug'] as const).map((level) =>
+      spyOn(logger, level).mockImplementation(() => {}),
+    );
     schemaName = await createIsolatedSchema(testDatabaseUrl!, 'cm_ctx_recency');
     pool = poolForSchema(testDatabaseUrl!, schemaName);
     client = await pool.connect();
@@ -52,149 +115,306 @@ describe('POST /v1/context recency mode (no query)', () => {
     const project = await storage.projects.create({ teamId, name: 'P' });
     projectId = project.id;
 
-    // Sequential awaited creates so `updated_at` strictly increases —
-    // recency order should come back newest-first.
-    await storage.observations.create({ projectId, teamId, kind: 'manual', content: 'first observation about setup' });
-    await storage.observations.create({ projectId, teamId, kind: 'manual', content: 'second observation about routing' });
-    await storage.observations.create({ projectId, teamId, kind: 'manual', content: 'third observation about deployment' });
+    const claudeSession = await storage.sessions.create({
+      projectId, teamId, contentSessionId: 'claude-session', platformSource: 'claude',
+    });
+    claudeSessionId = claudeSession.id;
+    const cursorSession = await storage.sessions.create({
+      projectId, teamId, contentSessionId: 'cursor-session', platformSource: 'cursor',
+    });
 
-    const k = newApiKey(); readKey = k.raw;
-    await storage.auth.createApiKey({ keyHash: k.hash, teamId, projectId: null, actorId: 't', scopes: ['memories:read', 'memories:write'] });
+    await observation({ content: 'first observation about setup', minutesAgo: 30, serverSessionId: claudeSession.id, folderProject: 'alpha' });
+    await observation({ content: 'second observation about routing', minutesAgo: 20, serverSessionId: claudeSession.id, folderProject: 'beta' });
+    await observation({ content: 'third observation about deployment', minutesAgo: 10, serverSessionId: claudeSession.id, folderProject: 'alpha' });
+    await observation({ content: 'cursor observation about deployment', minutesAgo: 5, serverSessionId: cursorSession.id, folderProject: 'alpha' });
+    await observation({ content: 'unlabelled observation without a session', minutesAgo: 1 });
+
+    const key = newApiKey();
+    apiKey = key.raw;
+    await storage.auth.createApiKey({
+      keyHash: key.hash, teamId, projectId: null, actorId: 't', scopes: ['memories:read', 'memories:write'],
+    });
 
     server = new Server({
-      getInitializationComplete: () => true, getMcpReady: () => true,
-      onShutdown: mock(() => Promise.resolve()), onRestart: mock(() => Promise.resolve()),
-      workerPath: '/test/worker.cjs', runtime: 'server-beta',
+      getInitializationComplete: () => true,
+      getMcpReady: () => true,
+      onShutdown: mock(() => Promise.resolve()),
+      onRestart: mock(() => Promise.resolve()),
+      workerPath: '/test/worker.cjs',
+      runtime: 'server-beta',
       getAiStatus: () => ({ provider: 'disabled', authMethod: 'api-key', lastInteraction: null }),
     });
     server.registerRoutes(new ServerV1PostgresRoutes({
-      pool: pool as never, queueManager: new DisabledServerQueueManager('disabled'),
+      pool: pool as never,
+      queueManager: new DisabledServerQueueManager('disabled'),
       authMode: 'api-key',
     }));
     server.finalizeRoutes();
     await server.listen(0, '127.0.0.1');
-    const addr = server.getHttpServer()?.address();
-    if (!addr || typeof addr === 'string') throw new Error('no port');
-    port = addr.port;
+    const address = server.getHttpServer()?.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    port = address.port;
   });
 
   afterEach(async () => {
-    try { await server.close(); } catch (e: unknown) {
-      if ((e as NodeJS.ErrnoException)?.code !== 'ERR_SERVER_NOT_RUNNING') throw e;
+    try { await server.close(); } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ERR_SERVER_NOT_RUNNING') throw error;
     }
     client.release();
     await pool.end();
     await dropSchema(testDatabaseUrl!, schemaName);
-    spies.forEach((s) => s.mockRestore());
+    spies.forEach((spy) => spy.mockRestore());
     mock.restore();
   });
 
-  const url = (p: string) => `http://127.0.0.1:${port}${p}`;
-  const auth = () => ({ Authorization: `Bearer ${readKey}`, 'Content-Type': 'application/json' });
-  const post = (p: string, body: unknown) =>
-    fetch(url(p), { method: 'POST', headers: auth(), body: JSON.stringify(body) });
-
-  it('returns recency-ordered observations and a joined context string when query is omitted', async () => {
-    const r = await post('/v1/context', { projectId });
-    expect(r.status).toBe(200);
-    const body = await r.json() as { observations: Array<{ content: string }>; context: string };
-    expect(body.observations).toHaveLength(3);
-    // Newest first.
-    expect(body.observations[0].content).toContain('third observation');
-    expect(body.observations[2].content).toContain('first observation');
-    expect(body.context).toContain('third observation');
-    expect(body.context).toContain('first observation');
-  });
-
-  it('prefixes every memory in the context string with its id and UTC creation date, in observation order', async () => {
-    const titled = await storage.observations.create({
-      projectId, teamId, kind: 'manual',
-      content: 'Titled memory\nbody under the title', metadata: { title: 'Titled memory' },
+  async function context(body: Record<string, unknown>): Promise<{ status: number; contents: string[]; context: string }> {
+    const response = await fetch(`http://127.0.0.1:${port}/v1/context`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId, ...body }),
     });
-    const r = await post('/v1/context', { projectId });
-    expect(r.status).toBe(200);
-    const body = await r.json() as {
-      observations: Array<{ id: string; content: string; createdAtEpoch: number }>;
-      context: string;
-    };
-    const day = (epoch: number) => new Date(epoch).toISOString().slice(0, 10);
-    const [first, ...rest] = body.observations;
-    expect(first.id).toBe(titled.id);
-    expect(body.context).toBe([
-      `# Project memory: ${body.observations.length} memories, newest first`,
-      `[memory:${titled.id} · ${day(first.createdAtEpoch)}] Titled memory\nbody under the title`,
-      ...rest.map(o => `[memory:${o.id} · ${day(o.createdAtEpoch)}] ${o.content}`),
-    ].join('\n\n'));
-    // The observations array itself is unchanged: raw content, no header.
-    expect(first.content).toBe('Titled memory\nbody under the title');
-  });
+    if (response.status !== 200) return { status: response.status, contents: [], context: '' };
+    const json = await response.json() as { observations: Array<{ content: string }>; context: string };
+    return { status: 200, contents: json.observations.map((o) => o.content), context: json.context };
+  }
 
-  it('labels a query-ranked context block without claiming newest-first order', async () => {
-    const r = await post('/v1/context', { projectId, query: 'routing' });
-    expect(r.status).toBe(200);
-    const body = await r.json() as { observations: Array<{ id: string; createdAtEpoch: number }>; context: string };
-    const [only] = body.observations;
-    const day = new Date(only.createdAtEpoch).toISOString().slice(0, 10);
-    expect(body.context).toBe(
-      `# Project memory: 1 memories\n\n[memory:${only.id} · ${day}] second observation about routing`,
-    );
-  });
-
-  it('returns an empty context string, with no header, when the project has no memories', async () => {
-    const empty = await storage.projects.create({ teamId, name: 'Empty' });
-    const r = await post('/v1/context', { projectId: empty.id });
-    expect(r.status).toBe(200);
-    expect(await r.json()).toEqual({ observations: [], context: '' });
+  it('returns observations newest first, with a joined context string, when query is omitted', async () => {
+    const result = await context({});
+    expect(result.status).toBe(200);
+    expect(result.contents).toEqual([
+      'unlabelled observation without a session',
+      'cursor observation about deployment',
+      'third observation about deployment',
+      'second observation about routing',
+      'first observation about setup',
+    ]);
+    expect(result.context).toContain('third observation');
   });
 
   it('respects `limit` in recency mode', async () => {
-    const r = await post('/v1/context', { projectId, limit: 2 });
-    expect(r.status).toBe(200);
-    const body = await r.json() as { observations: Array<{ content: string }> };
-    expect(body.observations).toHaveLength(2);
-    expect(body.observations[0].content).toContain('third observation');
-    expect(body.observations[1].content).toContain('second observation');
+    const result = await context({ limit: 2 });
+    expect(result.contents).toEqual([
+      'unlabelled observation without a session',
+      'cursor observation about deployment',
+    ]);
   });
 
-  it('still does relevance-ranked search when query is provided (no regression)', async () => {
-    const r = await post('/v1/context', { projectId, query: 'routing' });
-    expect(r.status).toBe(200);
-    const body = await r.json() as { observations: Array<{ content: string }> };
-    expect(body.observations).toHaveLength(1);
-    expect(body.observations[0].content).toContain('second observation');
+  it('selects summary and observation allowances within the same folder and platform scope', async () => {
+    const summary = await storage.observations.create({
+      projectId, teamId, serverSessionId: claudeSessionId, kind: 'summary',
+      content: 'Older alpha session summary', metadata: { project: 'alpha' },
+    });
+    await client.query("UPDATE observations SET created_at = now() - interval '1 day' WHERE id = $1", [summary.id]);
+    await storage.observations.create({
+      projectId, teamId, serverSessionId: claudeSessionId, kind: 'summary',
+      content: 'Newer beta session summary', metadata: { project: 'beta' },
+    });
+    const result = await context({ limit: 3, summaryLimit: 1, folderProjects: ['alpha'], platformSource: 'claude' });
+    expect(result.status).toBe(200);
+    expect(result.contents).toEqual([
+      'third observation about deployment',
+      'first observation about setup',
+      'Older alpha session summary',
+    ]);
+    // A category with no rows does not donate its allowance to the other kind.
+    const noSummary = await context({ limit: 3, summaryLimit: 3, platformSource: 'cursor' });
+    expect(noSummary.status).toBe(200);
+    expect(noSummary.contents).toEqual([]);
+    expect((await context({ limit: 2, summaryLimit: 0 })).contents).toHaveLength(2);
+    expect((await context({ limit: 2, summaryLimit: 2 })).contents).toHaveLength(2);
   });
 
-  it('treats an empty-string query the same as omitted (recency mode, not a 0-result FTS match)', async () => {
-    const r = await post('/v1/context', { projectId, query: '' });
-    expect(r.status).toBe(200);
-    const body = await r.json() as { observations: Array<{ content: string }> };
-    expect(body.observations).toHaveLength(3);
-    expect(body.observations[0].content).toContain('third observation');
+  it('rejects a summary allowance beyond the total limit or on a relevance request', async () => {
+    for (const body of [
+      { limit: 2, summaryLimit: 3 },
+      { limit: 2, summaryLimit: -1 },
+      { limit: 2, summaryLimit: 1, query: 'deployment' },
+    ]) expect((await context(body)).status).toBe(400);
   });
 
-  it('/v1/search still requires a non-empty query (no change to that route)', async () => {
-    const r = await post('/v1/search', { projectId });
-    expect(r.status).toBe(400);
+  it('applies the platform filter in recency mode', async () => {
+    const result = await context({ platformSource: 'claude' });
+    expect(result.contents).toEqual([
+      'third observation about deployment',
+      'second observation about routing',
+      'first observation about setup',
+    ]);
   });
 
-  it('orders by creation time, not last-modified time — updating an old observation must not move it to the top', async () => {
-    // "first observation" is the oldest by creation time. Bump its
-    // updated_at far into the future without touching created_at (a raw
-    // UPDATE, since the repository has no update() method) — recency mode
-    // must still surface it last, matching "what happened recently" rather
-    // than "what was last touched".
-    const rows = await client.query<{ id: string }>(
-      `SELECT id FROM observations WHERE project_id = $1 AND content LIKE '%first observation%'`,
-      [projectId],
+  it('applies the folder filter, excluding rows without a folder label', async () => {
+    const result = await context({ folderProjects: ['alpha'] });
+    expect(result.contents).toEqual([
+      'cursor observation about deployment',
+      'third observation about deployment',
+      'first observation about setup',
+    ]);
+  });
+
+  it('combines the platform and folder filters', async () => {
+    const result = await context({ platformSource: 'claude', folderProjects: ['alpha', 'beta'] });
+    expect(result.contents).toEqual([
+      'third observation about deployment',
+      'second observation about routing',
+      'first observation about setup',
+    ]);
+  });
+
+  it('matches folder labels case-insensitively, as the SQLite read path does (#3536)', async () => {
+    // Two checkouts of one repo whose directory names differ only in case
+    // (`PasteyPal` on one machine, `pasteypal` on another) must read one bucket.
+    await observation({ content: 'written from the PasteyPal checkout', minutesAgo: 3, folderProject: 'PasteyPal' });
+    await observation({ content: 'written from the pasteypal checkout', minutesAgo: 2, folderProject: 'pasteypal' });
+
+    expect((await context({ folderProjects: ['pasteypal'] })).contents).toEqual([
+      'written from the pasteypal checkout',
+      'written from the PasteyPal checkout',
+    ]);
+    expect((await context({ folderProjects: ['PASTEYPAL'] })).contents).toHaveLength(2);
+    expect((await context({ folderProjects: ['ALPHA'], platformSource: 'claude' })).contents).toEqual([
+      'third observation about deployment',
+      'first observation about setup',
+    ]);
+  });
+
+  it('folds only ASCII case in folder labels, exactly like SQLite NOCASE', async () => {
+    // SQLite's NOCASE collation folds A-Z only, so `École` and `école` are two
+    // keys on the worker path. The server must not merge what the worker keeps
+    // apart.
+    await observation({ content: 'written from the École checkout', minutesAgo: 3, folderProject: 'École' });
+    const differentCase = await context({ folderProjects: ['école'] });
+    expect(differentCase.status).toBe(200);
+    expect(differentCase.contents).toEqual([]);
+    expect((await context({ folderProjects: ['ÉCOLE'] })).contents).toEqual(['written from the École checkout']);
+  });
+
+  it('leaves subagent rows out when excludeSubagents is set, keeping main-agent, agent-id-only and summary rows', async () => {
+    await observationFromEvent({
+      content: 'subagent step-log',
+      minutesAgo: 4,
+      folderProject: 'delta',
+      payload: { tool_name: 'Bash', agentId: 'agent-1', agentType: 'Explore' },
+    });
+    await observationFromEvent({
+      content: 'main agent decision',
+      minutesAgo: 3,
+      folderProject: 'delta',
+      payload: { tool_name: 'Edit' },
+    });
+    // Transcript-watch rows carry an agent id alone (a Grok Bot seat): main-agent work.
+    await observationFromEvent({
+      content: 'seat diary note',
+      minutesAgo: 2,
+      folderProject: 'delta',
+      payload: { tool_name: 'Write', agentId: 'seat-7', agentType: '' },
+    });
+    const summaryId = await observation({ content: 'session summary', minutesAgo: 1, folderProject: 'delta' });
+    await client.query(`UPDATE observations SET kind = 'summary' WHERE id = $1`, [summaryId]);
+
+    expect((await context({ folderProjects: ['delta'], excludeSubagents: true })).contents).toEqual([
+      'session summary',
+      'seat diary note',
+      'main agent decision',
+    ]);
+    expect((await context({ limit: 3, summaryLimit: 1, folderProjects: ['delta'], excludeSubagents: true })).contents).toEqual([
+      'session summary',
+      'seat diary note',
+      'main agent decision',
+    ]);
+    // Opted out (CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY=false): everything comes back.
+    expect((await context({ folderProjects: ['delta'], excludeSubagents: false })).contents).toHaveLength(4);
+    expect((await context({ folderProjects: ['delta'] })).contents).toHaveLength(4);
+  });
+
+  it('still runs a relevance-ranked full-text search when a query is given', async () => {
+    expect((await context({ query: 'routing' })).contents).toEqual(['second observation about routing']);
+    expect((await context({ query: 'deployment', platformSource: 'cursor' })).contents)
+      .toEqual(['cursor observation about deployment']);
+  });
+
+  it('orders by creation time, so updating an old observation does not move it to the top', async () => {
+    await client.query(
+      `UPDATE observations SET updated_at = now() + interval '1 day' WHERE content = 'first observation about setup'`,
     );
-    const staleId = rows.rows[0]?.id;
-    expect(staleId).toBeTruthy();
-    await client.query(`UPDATE observations SET updated_at = now() + interval '1 day' WHERE id = $1`, [staleId]);
+    const result = await context({});
+    expect(result.contents[0]).toBe('unlabelled observation without a session');
+    expect(result.contents.at(-1)).toBe('first observation about setup');
+  });
 
-    const r = await post('/v1/context', { projectId });
-    expect(r.status).toBe(200);
-    const body = await r.json() as { observations: Array<{ content: string }> };
-    expect(body.observations[0].content).toContain('third observation');
-    expect(body.observations[2].content).toContain('first observation');
+  it('defaults to 50 rows without a query and 10 with one', async () => {
+    for (let index = 0; index < 46; index++) {
+      await observation({ content: `bulk note number ${index}`, minutesAgo: 60 + index });
+    }
+    expect((await context({})).contents).toHaveLength(50);
+    expect((await context({ query: 'bulk note' })).contents).toHaveLength(10);
+  });
+
+  it('caps limit at 200 and rejects an empty query string', async () => {
+    expect((await context({ limit: 200 })).status).toBe(200);
+    expect((await context({ limit: 201 })).status).toBe(400);
+    // The key is omitted for recency; an empty string is a malformed query.
+    expect((await context({ query: '' })).status).toBe(400);
+  });
+
+  it('leaves /v1/search requiring a query', async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/v1/search`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId }),
+    });
+    expect(response.status).toBe(400);
+  });
+
+  async function seedModeFilteredRows(): Promise<void> {
+    const rows = [
+      { content: 'allowed mode memory', kind: 'decision', concepts: ['pattern'], minutesAgo: 20 },
+      { content: 'excluded type memory', kind: 'bugfix', concepts: ['pattern'], minutesAgo: 1 },
+      { content: 'excluded concept memory', kind: 'decision', concepts: ['other'], minutesAgo: 2 },
+      { content: 'malformed concept memory', kind: 'decision', concepts: { pattern: true }, minutesAgo: 3 },
+      { content: 'retained summary', kind: 'summary', concepts: null, minutesAgo: 10 },
+    ];
+    for (const row of rows) {
+      const created = await storage.observations.create({
+        projectId, teamId, kind: row.kind, content: row.content,
+        metadata: { project: 'mode-filtered', concepts: row.concepts },
+      });
+      await client.query("UPDATE observations SET created_at = now() - ($2::int * interval '1 minute') WHERE id = $1", [created.id, row.minutesAgo]);
+    }
+  }
+
+  it('applies observation mode filters before LIMIT without filtering the summary allowance', async () => {
+    await seedModeFilteredRows();
+    const result = await context({
+      folderProjects: ['mode-filtered'], limit: 2, summaryLimit: 1,
+      observationTypes: ['decision'], observationConcepts: ['pattern'],
+    });
+    expect(result.status).toBe(200);
+    expect(result.contents).toEqual(['retained summary', 'allowed mode memory']);
+  });
+
+  it('treats an empty type or concept selection as no observations and preserves omitted-filter compatibility', async () => {
+    await seedModeFilteredRows();
+    for (const filters of [{ observationTypes: [] }, { observationConcepts: [] }]) {
+      const result = await context({ folderProjects: ['mode-filtered'], ...filters });
+      expect(result.status).toBe(200);
+      expect(result.contents).toEqual(['retained summary']);
+    }
+    expect((await context({ folderProjects: ['mode-filtered'] })).contents).toHaveLength(5);
+  });
+
+  it('applies mode filters to relevance context before the ranked result limit', async () => {
+    await seedModeFilteredRows();
+    const result = await context({
+      folderProjects: ['mode-filtered'], query: 'memory', limit: 1,
+      observationTypes: ['decision'], observationConcepts: ['pattern'],
+    });
+    expect(result.status).toBe(200);
+    expect(result.contents).toEqual(['allowed mode memory']);
+  });
+
+  it('validates mode filter arrays instead of silently ignoring malformed selections', async () => {
+    for (const filters of [
+      { observationTypes: 'decision' }, { observationTypes: [''] },
+      { observationConcepts: 'pattern' }, { observationConcepts: [1] },
+    ]) expect((await context(filters)).status).toBe(400);
   });
 });

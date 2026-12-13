@@ -1,14 +1,6 @@
-
 import { describe, it, expect, mock, beforeEach, afterEach, spyOn } from 'bun:test';
 import type { Request, Response } from 'express';
 import { logger } from '../../../../src/utils/logger.js';
-
-mock.module('../../../../src/shared/paths.js', () => ({
-  getPackageRoot: () => '/tmp/test',
-}));
-mock.module('../../../../src/shared/worker-utils.js', () => ({
-  getWorkerPort: () => 37777,
-}));
 
 import { MemoryRoutes } from '../../../../src/services/worker/http/routes/MemoryRoutes.js';
 
@@ -70,7 +62,7 @@ describe('MemoryRoutes — POST /api/memory/save (#2116)', () => {
       storeObservationCalls.push(args);
       return { id: 42, createdAtEpoch: 1234567890 };
     });
-    mockGetOrCreateManualSession = mock((project: string) => `manual-${project}`);
+    mockGetOrCreateManualSession = mock((project: string, _platformSource?: string) => `manual-${project}`);
 
     const mockDbManager = {
       getSessionStore: () => ({
@@ -133,7 +125,7 @@ describe('MemoryRoutes — POST /api/memory/save (#2116)', () => {
     });
     handler(req as Request, res as Response);
 
-    expect(mockGetOrCreateManualSession).toHaveBeenCalledWith('top-level-project');
+    expect(mockGetOrCreateManualSession).toHaveBeenCalledWith('top-level-project', undefined);
     expect(storeObservationCalls[0][1]).toBe('top-level-project');
   });
 
@@ -145,7 +137,7 @@ describe('MemoryRoutes — POST /api/memory/save (#2116)', () => {
     });
     handler(req as Request, res as Response);
 
-    expect(mockGetOrCreateManualSession).toHaveBeenCalledWith('my-custom-project');
+    expect(mockGetOrCreateManualSession).toHaveBeenCalledWith('my-custom-project', undefined);
     expect(storeObservationCalls[0][1]).toBe('my-custom-project');
   });
 
@@ -154,8 +146,19 @@ describe('MemoryRoutes — POST /api/memory/save (#2116)', () => {
     const { req, res } = createMockReqRes({ text: 'hello' });
     handler(req as Request, res as Response);
 
-    expect(mockGetOrCreateManualSession).toHaveBeenCalledWith('claude-mem');
+    expect(mockGetOrCreateManualSession).toHaveBeenCalledWith('claude-mem', undefined);
     expect(storeObservationCalls[0][1]).toBe('claude-mem');
+  });
+
+  it('honors metadata.platformSource on manual save', () => {
+    const handler = buildHandler();
+    const { req, res } = createMockReqRes({
+      text: 'hello from cursor',
+      metadata: { platformSource: 'cursor' },
+    });
+    handler(req as Request, res as Response);
+
+    expect(mockGetOrCreateManualSession).toHaveBeenCalledWith('claude-mem', 'cursor');
   });
 
   it('rejects unknown top-level fields with HTTP 400 (no silent drop)', () => {
@@ -174,5 +177,23 @@ describe('MemoryRoutes — POST /api/memory/save (#2116)', () => {
 
     expect(statusSpy).toHaveBeenCalledWith(400);
     expect(mockStoreObservation).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a text-derived title when the title is whitespace-only', () => {
+    const handler = buildHandler();
+    const { req, res } = createMockReqRes({ text: 'the memory body text', title: '   ' });
+    handler(req as Request, res as Response);
+
+    expect(mockStoreObservation).toHaveBeenCalledTimes(1);
+    // A whitespace-only title must not reach storeObservation (it would throw); use the text.
+    expect(storeObservationCalls[0][2].title).toBe('the memory body text');
+  });
+
+  it('uses the provided title (trimmed) when it has content', () => {
+    const handler = buildHandler();
+    const { req, res } = createMockReqRes({ text: 'body', title: '  My Title  ' });
+    handler(req as Request, res as Response);
+
+    expect(storeObservationCalls[0][2].title).toBe('My Title');
   });
 });

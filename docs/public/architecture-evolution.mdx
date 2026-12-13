@@ -273,7 +273,7 @@ Problems:
 ```
 4 MCP tools following 3-layer workflow:
 
-1. __IMPORTANT - Workflow documentation (always visible)
+1. important_workflow - Workflow documentation (always visible)
    "3-LAYER WORKFLOW (ALWAYS FOLLOW):
     1. search(query) → Get index with IDs
     2. timeline(anchor=ID) → Get context
@@ -290,7 +290,7 @@ Benefits:
 - Simple schemas (additionalProperties: true)
 - Clear workflow pattern
 - Code size: ~312 lines in mcp-server.ts (88% reduction)
-- ~10x token savings
+- Index rows are ~50-100 tokens, about a tenth of a ~500-1,000-token record (a size ratio, not a measured saving)
 ```
 
 ### Migration: Skill-Based Search Removed
@@ -350,7 +350,7 @@ Before: Claude had to remember progressive disclosure pattern
 
 After: Tool structure makes it impossible to skip steps
 - Can't get details without IDs from search
-- Can't search without seeing __IMPORTANT reminder
+- Can't search without seeing important_workflow reminder
 - Timeline provides middle ground (context without full details)
 
 ### Impact
@@ -363,9 +363,10 @@ Traditional: Fetch 20 observations upfront
 
 3-Layer Workflow:
 → search (20 results): ~1,000-2,000 tokens
-→ Review index, identify 3 relevant IDs
+→ timeline around relevant IDs: ~300-600 tokens
+→ Review context, select 3 relevant IDs
 → get_observations (3 IDs): ~1,500-3,000 tokens
-→ Total: 2,500-5,000 tokens (50-75% savings)
+→ Total: ~2,800-5,600 tokens
 ```
 
 **Code Simplicity:**

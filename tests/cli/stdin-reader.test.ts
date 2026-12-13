@@ -1,32 +1,29 @@
 
 import { describe, it, expect, afterEach } from 'bun:test';
-import { Readable } from 'stream';
 
 import { readJsonFromStdin } from '../../src/cli/stdin-reader.js';
-
-const realStdin = process.stdin;
-const realStdinDescriptor = Object.getOwnPropertyDescriptor(process, 'stdin');
-
-function installFakeStdin(payload: string): void {
-  const fake = Readable.from([payload], { objectMode: false }) as unknown as NodeJS.ReadStream;
-  Object.defineProperty(fake, 'isTTY', { value: false, configurable: true });
-  Object.defineProperty(process, 'stdin', {
-    configurable: true,
-    enumerable: realStdinDescriptor?.enumerable ?? true,
-    writable: true,
-    value: fake,
-  });
-}
+import { installFakeStdin, restoreStdin } from '../fake-stdin.js';
+import { PassThrough } from 'node:stream';
 
 afterEach(() => {
-  if (realStdinDescriptor) {
-    Object.defineProperty(process, 'stdin', realStdinDescriptor);
-  } else {
-    Object.defineProperty(process, 'stdin', { value: realStdin, configurable: true, writable: true });
-  }
+  restoreStdin();
 });
 
 describe('readJsonFromStdin — onEnd contract (#2089)', () => {
+  it('accepts an injected open stream with fragmented UTF-8 without removing other listeners', async () => {
+    const input = new PassThrough();
+    const owner = () => {};
+    input.on('data', owner);
+    try {
+      const pending = readJsonFromStdin({ stdin: input, safetyTimeoutMs: 1000 });
+      const data = Buffer.from('{"text":"Grüße 🙂"}');
+      input.write(data.subarray(0, data.length - 4));
+      input.write(data.subarray(data.length - 4));
+      expect(await pending).toEqual({ text: 'Grüße 🙂' });
+      expect(input.listeners('data')).toContain(owner);
+    } finally { input.destroy(); }
+  });
+
   it('resolves with parsed JSON when stdin yields a complete object', async () => {
     installFakeStdin('{"hello":"world"}');
     const result = await readJsonFromStdin();
@@ -47,5 +44,47 @@ describe('readJsonFromStdin — onEnd contract (#2089)', () => {
   it('rejects when stdin closes with junk that is clearly not JSON', async () => {
     installFakeStdin('not json at all');
     await expect(readJsonFromStdin()).rejects.toThrow(/Malformed JSON at stdin EOF/);
+  });
+});
+
+describe('readJsonFromStdin — chunked large payloads', () => {
+  it('does not re-parse the whole buffer on every chunk', async () => {
+    const input = new PassThrough();
+    const realParse = JSON.parse;
+    let parses = 0;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => { parses++; return realParse(...args); }) as typeof JSON.parse;
+    try {
+      const pending = readJsonFromStdin({ stdin: input, safetyTimeoutMs: 5000 });
+      const payload = JSON.stringify({ tool_name: 'Read', tool_response: { content: 'x'.repeat(2 * 1024 * 1024) } });
+      for (let i = 0; i < payload.length; i += 64 * 1024) input.write(payload.slice(i, i + 64 * 1024));
+      const result = await pending as { tool_name: string };
+      expect(result.tool_name).toBe('Read');
+      // 33 chunks; only the one that ends the object is worth parsing.
+      expect(parses).toBe(1);
+    } finally {
+      JSON.parse = realParse;
+      input.destroy();
+    }
+  });
+
+  it('still resolves early when trailing whitespace arrives in its own chunk', async () => {
+    const input = new PassThrough();
+    try {
+      const pending = readJsonFromStdin({ stdin: input, safetyTimeoutMs: 5000 });
+      input.write('{"a":');
+      input.write('1}');
+      input.write('\n');
+      expect(await pending).toEqual({ a: 1 });
+    } finally { input.destroy(); }
+  });
+
+  it('keeps reading when a chunk ends on a brace inside a string', async () => {
+    const input = new PassThrough();
+    try {
+      const pending = readJsonFromStdin({ stdin: input, safetyTimeoutMs: 5000 });
+      input.write('{"code":"function f() {}');
+      input.write('","n":2}');
+      expect(await pending).toEqual({ code: 'function f() {}', n: 2 });
+    } finally { input.destroy(); }
   });
 });

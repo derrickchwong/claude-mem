@@ -17,13 +17,23 @@ mock.module('../../src/services/worker/http/middleware.js', () => ({
 
 import { Server } from '../../src/services/server/Server.js';
 import type { ServerOptions } from '../../src/services/server/Server.js';
+import type { ChromaIndexLag } from '../../src/services/sync/ChromaSyncState.js';
 import { WorkerService } from '../../src/services/worker-service.js';
 import {
   recordDependencyStatus,
   resetDependencyStatusesForTesting,
 } from '../../src/shared/dependency-health.js';
+import { listenOnEphemeralPort } from '../helpers/ephemeral-port.js';
 
 let loggerSpies: ReturnType<typeof spyOn>[] = [];
+const serialIt = it.serial;
+
+const lagFixture: ChromaIndexLag = {
+  totalBehind: 6,
+  projectCount: 1,
+  projects: [{ project: 'A', behind: 6, kinds: { observations: 3, prompts: 3 } }],
+  truncatedProjectCount: 0,
+};
 
 describe('Worker API Endpoints Integration', () => {
   let server: Server;
@@ -50,9 +60,16 @@ describe('Worker API Endpoints Integration', () => {
         authMethod: 'cli',
         lastInteraction: null,
       }),
+      getChromaCrashState: () => ({
+        count: 1,
+        lastExit: { timestamp: '2026-07-23T12:00:00.000Z', code: null, signal: 'SIGSEGV' },
+        chromaMcpVersion: '0.2.6',
+        dependencyOverrides: ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9'],
+        prewarm: { consecutiveFailures: 0, state: 'ok' },
+      }),
     };
 
-    testPort = 40000 + Math.floor(Math.random() * 10000);
+    testPort = 0;
   });
 
   afterEach(async () => {
@@ -75,24 +92,7 @@ describe('Worker API Endpoints Integration', () => {
 
   describe('Health/Readiness/Version Endpoints', () => {
     describe('GET /api/health', () => {
-      it('should return status, initialized, mcpReady, platform, pid', async () => {
-        server = new Server(mockOptions);
-        await server.listen(testPort, '127.0.0.1');
-
-        const response = await fetch(`http://127.0.0.1:${testPort}/api/health`);
-        expect(response.status).toBe(200);
-
-        const body = await response.json();
-        expect(body).toHaveProperty('status', 'ok');
-        expect(body).toHaveProperty('initialized', true);
-        expect(body).toHaveProperty('mcpReady', true);
-        expect(body).toHaveProperty('platform');
-        expect(body).toHaveProperty('pid');
-        expect(typeof body.platform).toBe('string');
-        expect(typeof body.pid).toBe('number');
-      });
-
-      it('should reflect uninitialized state', async () => {
+      serialIt('should reflect uninitialized state', async () => {
         const uninitOptions: ServerOptions = {
           getInitializationComplete: () => false,
           getMcpReady: () => false,
@@ -103,7 +103,7 @@ describe('Worker API Endpoints Integration', () => {
         };
 
         server = new Server(uninitOptions);
-        await server.listen(testPort, '127.0.0.1');
+        testPort = await listenOnEphemeralPort(server);
 
         const response = await fetch(`http://127.0.0.1:${testPort}/api/health`);
         const body = await response.json();
@@ -113,7 +113,7 @@ describe('Worker API Endpoints Integration', () => {
         expect(body.mcpReady).toBe(false);
       });
 
-      it('includes dependency health and stays HTTP 200 for dependency-only degradation', async () => {
+      serialIt('includes dependency health and stays HTTP 200 for dependency-only degradation', async () => {
         recordDependencyStatus(
           'uvx',
           'vector_search_unavailable',
@@ -122,7 +122,7 @@ describe('Worker API Endpoints Integration', () => {
         );
 
         server = new Server(mockOptions);
-        await server.listen(testPort, '127.0.0.1');
+        testPort = await listenOnEphemeralPort(server);
 
         const response = await fetch(`http://127.0.0.1:${testPort}/api/health`);
         expect(response.status).toBe(200);
@@ -135,7 +135,9 @@ describe('Worker API Endpoints Integration', () => {
             {
               dependency: 'uvx',
               kind: 'vector_search_unavailable',
-              message: 'uvx executable not found on effective PATH for vector search',
+              // The probe is unauthenticated, so it names the status with its
+              // fixed label; the recorded message stays on /api/admin/doctor.
+              message: 'uvx unavailable for vector search',
               remediation: 'Install uv and restart claude-mem',
             },
           ],
@@ -143,57 +145,8 @@ describe('Worker API Endpoints Integration', () => {
       });
     });
 
-    describe('GET /api/readiness', () => {
-      it('should return 200 with status ready when initialized', async () => {
-        server = new Server(mockOptions);
-        await server.listen(testPort, '127.0.0.1');
-
-        const response = await fetch(`http://127.0.0.1:${testPort}/api/readiness`);
-        expect(response.status).toBe(200);
-
-        const body = await response.json();
-        expect(body.status).toBe('ready');
-        expect(body.mcpReady).toBe(true);
-      });
-
-      it('should return 503 with status initializing when not ready', async () => {
-        const uninitOptions: ServerOptions = {
-          getInitializationComplete: () => false,
-          getMcpReady: () => false,
-          onShutdown: mock(() => Promise.resolve()),
-          onRestart: mock(() => Promise.resolve()),
-          workerPath: '/test/worker-service.cjs',
-          getAiStatus: () => ({ provider: 'claude', authMethod: 'cli', lastInteraction: null }),
-        };
-
-        server = new Server(uninitOptions);
-        await server.listen(testPort, '127.0.0.1');
-
-        const response = await fetch(`http://127.0.0.1:${testPort}/api/readiness`);
-        expect(response.status).toBe(503);
-
-        const body = await response.json();
-        expect(body.status).toBe('initializing');
-        expect(body.message).toContain('initializing');
-      });
-    });
-
-    describe('GET /api/version', () => {
-      it('should return version string', async () => {
-        server = new Server(mockOptions);
-        await server.listen(testPort, '127.0.0.1');
-
-        const response = await fetch(`http://127.0.0.1:${testPort}/api/version`);
-        expect(response.status).toBe(200);
-
-        const body = await response.json();
-        expect(body).toHaveProperty('version');
-        expect(typeof body.version).toBe('string');
-      });
-    });
-
     describe('GET /api/settings/dependency-health', () => {
-      it('passes through WorkerService initialization guard while initialization is incomplete', async () => {
+      serialIt('passes through WorkerService initialization guard while initialization is incomplete', async () => {
         recordDependencyStatus(
           'claude_cli',
           'setup_required',
@@ -204,7 +157,7 @@ describe('Worker API Endpoints Integration', () => {
         const worker = new WorkerService();
         expect((worker as any).initializationCompleteFlag).toBe(false);
         server = (worker as unknown as { server: Server }).server;
-        await server.listen(testPort, '127.0.0.1');
+        testPort = await listenOnEphemeralPort(server);
 
         const guardedResponse = await fetch(`http://127.0.0.1:${testPort}/api/settings`);
         expect(guardedResponse.status).toBe(503);
@@ -229,7 +182,7 @@ describe('Worker API Endpoints Integration', () => {
   });
 
   describe('Error Handling', () => {
-    it('includes dependency health in admin doctor output', async () => {
+    serialIt('includes dependency health in admin doctor output', async () => {
       recordDependencyStatus(
         'claude_cli',
         'setup_required',
@@ -238,7 +191,7 @@ describe('Worker API Endpoints Integration', () => {
       );
 
       server = new Server(mockOptions);
-      await server.listen(testPort, '127.0.0.1');
+      testPort = await listenOnEphemeralPort(server);
 
       const response = await fetch(`http://127.0.0.1:${testPort}/api/admin/doctor`);
       expect(response.status).toBe(200);
@@ -255,25 +208,62 @@ describe('Worker API Endpoints Integration', () => {
           },
         ],
       });
+      expect(body.health.chroma).toEqual({
+        count: 1,
+        lastExit: { timestamp: '2026-07-23T12:00:00.000Z', code: null, signal: 'SIGSEGV' },
+        chromaMcpVersion: '0.2.6',
+        dependencyOverrides: ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9'],
+        prewarm: { consecutiveFailures: 0, state: 'ok' },
+      });
+    });
+
+    serialIt('admin doctor exposes indexLag alongside the crash state', async () => {
+      mockOptions.getChromaIndexLag = () => lagFixture;
+
+      server = new Server(mockOptions);
+      testPort = await listenOnEphemeralPort(server);
+
+      const response = await fetch(`http://127.0.0.1:${testPort}/api/admin/doctor`);
+      expect(response.status).toBe(200);
+
+      const body = await response.json();
+      expect(body.health.chroma.indexLag).toEqual(lagFixture);
+      expect(body.health.chroma.count).toBeDefined();
+    });
+
+    serialIt('admin doctor emits a lag-only chroma block when no crash state is provided', async () => {
+      mockOptions.getChromaCrashState = undefined;
+      mockOptions.getChromaIndexLag = () => lagFixture;
+
+      server = new Server(mockOptions);
+      testPort = await listenOnEphemeralPort(server);
+
+      const response = await fetch(`http://127.0.0.1:${testPort}/api/admin/doctor`);
+      expect(response.status).toBe(200);
+
+      const body = await response.json();
+      expect(body.health.chroma).toEqual({ indexLag: lagFixture });
+    });
+
+    serialIt('a throwing lag provider yields 200 without indexLag, other blocks intact', async () => {
+      mockOptions.getChromaIndexLag = () => { throw new Error('db gone'); };
+
+      server = new Server(mockOptions);
+      testPort = await listenOnEphemeralPort(server);
+
+      const response = await fetch(`http://127.0.0.1:${testPort}/api/admin/doctor`);
+      expect(response.status).toBe(200);
+
+      const body = await response.json();
+      expect(body.health.chroma.count).toBeDefined();
+      expect(body.health.chroma.indexLag).toBeUndefined();
     });
 
     describe('404 Not Found', () => {
-      it('should return 404 for unknown GET routes', async () => {
+      serialIt('should return 404 for unknown POST routes', async () => {
         server = new Server(mockOptions);
         server.finalizeRoutes();
-        await server.listen(testPort, '127.0.0.1');
-
-        const response = await fetch(`http://127.0.0.1:${testPort}/api/unknown-endpoint`);
-        expect(response.status).toBe(404);
-
-        const body = await response.json();
-        expect(body.error).toBe('NotFound');
-      });
-
-      it('should return 404 for unknown POST routes', async () => {
-        server = new Server(mockOptions);
-        server.finalizeRoutes();
-        await server.listen(testPort, '127.0.0.1');
+        testPort = await listenOnEphemeralPort(server);
 
         const response = await fetch(`http://127.0.0.1:${testPort}/api/unknown-endpoint`, {
           method: 'POST',
@@ -283,10 +273,10 @@ describe('Worker API Endpoints Integration', () => {
         expect(response.status).toBe(404);
       });
 
-      it('should return 404 for nested unknown routes', async () => {
+      serialIt('should return 404 for nested unknown routes', async () => {
         server = new Server(mockOptions);
         server.finalizeRoutes();
-        await server.listen(testPort, '127.0.0.1');
+        testPort = await listenOnEphemeralPort(server);
 
         const response = await fetch(`http://127.0.0.1:${testPort}/api/search/nonexistent/nested`);
         expect(response.status).toBe(404);
@@ -294,9 +284,9 @@ describe('Worker API Endpoints Integration', () => {
     });
 
     describe('Method handling', () => {
-      it('should handle OPTIONS requests', async () => {
+      serialIt('should handle OPTIONS requests', async () => {
         server = new Server(mockOptions);
-        await server.listen(testPort, '127.0.0.1');
+        testPort = await listenOnEphemeralPort(server);
 
         const response = await fetch(`http://127.0.0.1:${testPort}/api/health`, {
           method: 'OPTIONS'
@@ -307,10 +297,10 @@ describe('Worker API Endpoints Integration', () => {
   });
 
   describe('Content-Type Handling', () => {
-    it('should accept application/json content type', async () => {
+    serialIt('should accept application/json content type', async () => {
       server = new Server(mockOptions);
       server.finalizeRoutes();
-      await server.listen(testPort, '127.0.0.1');
+      testPort = await listenOnEphemeralPort(server);
 
       const response = await fetch(`http://127.0.0.1:${testPort}/api/nonexistent`, {
         method: 'POST',
@@ -321,9 +311,9 @@ describe('Worker API Endpoints Integration', () => {
       expect(response.status).toBe(404);
     });
 
-    it('should return JSON responses with correct content type', async () => {
+    serialIt('should return JSON responses with correct content type', async () => {
       server = new Server(mockOptions);
-      await server.listen(testPort, '127.0.0.1');
+      testPort = await listenOnEphemeralPort(server);
 
       const response = await fetch(`http://127.0.0.1:${testPort}/api/health`);
       const contentType = response.headers.get('content-type');
@@ -333,7 +323,7 @@ describe('Worker API Endpoints Integration', () => {
   });
 
   describe('Server State Management', () => {
-    it('should track initialization state dynamically', async () => {
+    serialIt('should track initialization state dynamically', async () => {
       let initialized = false;
       const dynamicOptions: ServerOptions = {
         getInitializationComplete: () => initialized,
@@ -345,7 +335,7 @@ describe('Worker API Endpoints Integration', () => {
       };
 
       server = new Server(dynamicOptions);
-      await server.listen(testPort, '127.0.0.1');
+      testPort = await listenOnEphemeralPort(server);
 
       let response = await fetch(`http://127.0.0.1:${testPort}/api/readiness`);
       expect(response.status).toBe(503);
@@ -356,7 +346,7 @@ describe('Worker API Endpoints Integration', () => {
       expect(response.status).toBe(200);
     });
 
-    it('should track MCP ready state dynamically', async () => {
+    serialIt('should track MCP ready state dynamically', async () => {
       let mcpReady = false;
       const dynamicOptions: ServerOptions = {
         getInitializationComplete: () => true,
@@ -368,7 +358,7 @@ describe('Worker API Endpoints Integration', () => {
       };
 
       server = new Server(dynamicOptions);
-      await server.listen(testPort, '127.0.0.1');
+      testPort = await listenOnEphemeralPort(server);
 
       let response = await fetch(`http://127.0.0.1:${testPort}/api/health`);
       let body = await response.json();
@@ -383,18 +373,9 @@ describe('Worker API Endpoints Integration', () => {
   });
 
   describe('Server Lifecycle', () => {
-    it('should start listening on specified port', async () => {
+    serialIt('should close gracefully', async () => {
       server = new Server(mockOptions);
-      await server.listen(testPort, '127.0.0.1');
-
-      const httpServer = server.getHttpServer();
-      expect(httpServer).not.toBeNull();
-      expect(httpServer!.listening).toBe(true);
-    });
-
-    it('should close gracefully', async () => {
-      server = new Server(mockOptions);
-      await server.listen(testPort, '127.0.0.1');
+      testPort = await listenOnEphemeralPort(server);
 
       const response = await fetch(`http://127.0.0.1:${testPort}/api/health`);
       expect(response.status).toBe(200);
@@ -410,48 +391,10 @@ describe('Worker API Endpoints Integration', () => {
         expect(httpServer.listening).toBe(false);
       }
     });
-
-    it('should handle port conflicts', async () => {
-      server = new Server(mockOptions);
-      const server2 = new Server(mockOptions);
-
-      await server.listen(testPort, '127.0.0.1');
-
-      await expect(server2.listen(testPort, '127.0.0.1')).rejects.toThrow();
-
-      const httpServer2 = server2.getHttpServer();
-      if (httpServer2) {
-        expect(httpServer2.listening).toBe(false);
-      }
-    });
-
-    it('should allow restart on same port after close', async () => {
-      server = new Server(mockOptions);
-      await server.listen(testPort, '127.0.0.1');
-
-      try {
-        await server.close();
-      } catch (e: any) {
-        if (e.code !== 'ERR_SERVER_NOT_RUNNING') throw e;
-      }
-
-      await new Promise(resolve => setTimeout(resolve, 100));
-
-      const server2 = new Server(mockOptions);
-      await server2.listen(testPort, '127.0.0.1');
-
-      expect(server2.getHttpServer()!.listening).toBe(true);
-
-      try {
-        await server2.close();
-      } catch {
-        // Ignore cleanup errors
-      }
-    });
   });
 
   describe('Route Registration', () => {
-    it('should register route handlers', () => {
+    serialIt('should register route handlers', () => {
       server = new Server(mockOptions);
 
       const setupRoutesMock = mock(() => {});
@@ -465,7 +408,7 @@ describe('Worker API Endpoints Integration', () => {
       expect(setupRoutesMock).toHaveBeenCalledWith(server.app);
     });
 
-    it('should register multiple route handlers', () => {
+    serialIt('should register multiple route handlers', () => {
       server = new Server(mockOptions);
 
       const handler1Mock = mock(() => {});

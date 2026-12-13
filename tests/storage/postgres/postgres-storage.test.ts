@@ -4,8 +4,8 @@ import {
   SERVER_POSTGRES_TABLES,
   bootstrapServerPostgresSchema,
   buildObservationGenerationKey,
-  buildOrFallbackFtsQuery,
   createPostgresStorageRepositories,
+  usesBm25Index,
   type PostgresPoolClient,
   type PostgresStorageRepositories
 } from '../../../src/storage/postgres/index.js';
@@ -85,28 +85,6 @@ describe('server beta postgres schema bootstrap', () => {
   });
 });
 
-describe('buildOrFallbackFtsQuery', () => {
-  it('ORs the words of a bare multi-word query', () => {
-    expect(buildOrFallbackFtsQuery('student application details')).toBe('student OR application OR details');
-  });
-
-  it('collapses arbitrary whitespace between words', () => {
-    expect(buildOrFallbackFtsQuery('  alpha \t beta\n gamma ')).toBe('alpha OR beta OR gamma');
-  });
-
-  it('returns null for single-word queries (nothing to relax)', () => {
-    expect(buildOrFallbackFtsQuery('deployment')).toBeNull();
-    expect(buildOrFallbackFtsQuery('  deployment  ')).toBeNull();
-  });
-
-  it('never rewrites queries that use explicit websearch operators', () => {
-    expect(buildOrFallbackFtsQuery('"student application" details')).toBeNull();
-    expect(buildOrFallbackFtsQuery('student OR application')).toBeNull();
-    expect(buildOrFallbackFtsQuery('student -application')).toBeNull();
-    expect(buildOrFallbackFtsQuery("student's application")).toBeNull();
-  });
-});
-
 describe('server beta postgres observation storage', () => {
   if (!testDatabaseUrl) {
     it.skip('requires explicit CLAUDE_MEM_TEST_POSTGRES_URL for Postgres integration tests', () => {});
@@ -164,6 +142,20 @@ describe('server beta postgres observation storage', () => {
     })).rejects.toThrow(/project_id must belong to team_id/);
   });
 
+  it('stores agent events whose payload carries NUL bytes from binary tool output', async () => {
+    const { project, session } = await createFixtureScope(storage);
+    const event = await storage.agentEvents.create({
+      projectId: project.id,
+      teamId: project.teamId,
+      serverSessionId: session.id,
+      sourceAdapter: 'claude-code',
+      eventType: 'tool_use',
+      payload: { tool_response: { stdout: '\x7fELF\u0002\u0000\u0000end' } },
+      occurredAt: new Date('2026-11-23T23:00:00.000Z')
+    });
+    expect((event.payload as { tool_response: { stdout: string } }).tool_response.stdout).toBe('\x7fELF\u0002end');
+  });
+
   it('deduplicates agent events with deterministic idempotency keys when source event IDs are omitted', async () => {
     const { project, session } = await createFixtureScope(storage);
     const occurredAt = new Date('2026-05-07T20:00:00.000Z');
@@ -209,6 +201,36 @@ describe('server beta postgres observation storage', () => {
     expect(second.id).toBe(first.id);
     expect(second.idempotencyKey).toBe(first.idempotencyKey);
     expect(duplicateNativeId.id).toBe(withNativeId.id);
+  });
+
+  it('keeps completed generation state when a session creation is replayed', async () => {
+    const { project } = await createFixtureScope(storage);
+    const request = { projectId: project.id, teamId: project.teamId, contentSessionId: 'replay' };
+    const first = await storage.sessions.create(request);
+    await storage.sessions.markGenerationCompleted({ ...request, id: first.id });
+    const replay = await storage.sessions.create(request);
+    expect(replay.id).toBe(first.id);
+    expect(replay.generationStatus).toBe('completed');
+    const explicit = await storage.sessions.create({ ...request, generationStatus: 'processing' });
+    expect(explicit.generationStatus).toBe('processing');
+  });
+
+  it('links an initially unscoped event when its session becomes known on redelivery', async () => {
+    const { project, session } = await createFixtureScope(storage);
+    const scope = { projectId: project.id, teamId: project.teamId };
+    const input = {
+      ...scope, contentSessionId: 'local-session', sourceAdapter: 'hook',
+      eventType: 'tool_use', occurredAt: new Date('2026-05-07T20:00:00Z')
+    };
+    const first = await storage.agentEvents.create(input);
+    expect(first.serverSessionId).toBeNull();
+    const linked = await storage.agentEvents.create({ ...input, serverSessionId: session.id });
+    expect(linked.id).toBe(first.id);
+    expect(linked.serverSessionId).toBe(session.id);
+    const other = await storage.sessions.create(scope);
+    const replay = await storage.agentEvents.create({ ...input, serverSessionId: other.id });
+    expect(replay.serverSessionId).toBe(session.id);
+    expect(await storage.agentEvents.listByProject({ ...scope, serverSessionId: session.id })).toHaveLength(1);
   });
 
   it('creates observations, searches content, links sources, and preserves generation retry idempotency', async () => {
@@ -268,269 +290,69 @@ describe('server beta postgres observation storage', () => {
     })).resolves.toHaveLength(1);
   });
 
-  it('falls back to OR semantics when a strict multi-word websearch query matches nothing', async () => {
-    const { project } = await createFixtureScope(storage);
-    const createObservation = (content: string) => storage.observations.create({
-      projectId: project.id,
-      teamId: project.teamId,
-      kind: 'manual',
-      content
-    });
-    const partialMatch = await createObservation('Updated the prototype layout from the Figma design tokens');
-    const unrelated = await createObservation('Batch conversion notes for the payroll pipeline');
-
-    // No stored row contains every word, so the strict AND pass is empty;
-    // the OR fallback surfaces the closest partial match instead.
-    const results = await storage.observations.search({
-      projectId: project.id,
-      teamId: project.teamId,
-      query: 'student application details prototype figma update'
-    });
-
-    expect(results.map(item => item.id)).toContain(partialMatch.id);
-    expect(results.map(item => item.id)).not.toContain(unrelated.id);
-    expect(results[0]?.id).toBe(partialMatch.id);
-  });
-
-  it('does not relax queries that use explicit websearch operators', async () => {
-    const { project } = await createFixtureScope(storage);
-    await storage.observations.create({
-      projectId: project.id,
-      teamId: project.teamId,
-      kind: 'manual',
-      content: 'Updated the prototype layout from the Figma design tokens'
-    });
-
-    // The quoted phrase matches nothing and expresses deliberate operator
-    // intent — no OR fallback, the empty result stands.
-    const results = await storage.observations.search({
-      projectId: project.id,
-      teamId: project.teamId,
-      query: '"student application" prototype'
-    });
-
-    expect(results).toHaveLength(0);
-  });
-
-  it('fetches observations by id, scoped to project and team, silently omitting misses and cross-scope ids', async () => {
-    const { project } = await createFixtureScope(storage);
-    const other = await createFixtureScope(storage);
-
-    const first = await storage.observations.create({
-      projectId: project.id,
-      teamId: project.teamId,
-      content: 'First batch-fetch observation'
-    });
-    const second = await storage.observations.create({
-      projectId: project.id,
-      teamId: project.teamId,
-      content: 'Second batch-fetch observation'
-    });
-    const otherProjectObservation = await storage.observations.create({
-      projectId: other.project.id,
-      teamId: other.project.teamId,
-      content: 'Different project, must not leak into the batch result'
-    });
-
-    const results = await storage.observations.getByIdsForScope({
-      ids: [first.id, second.id, otherProjectObservation.id, 'does-not-exist'],
-      projectId: project.id,
-      teamId: project.teamId
-    });
-
-    expect(results.map(o => o.id).sort()).toEqual([first.id, second.id].sort());
-  });
-
-  it('returns matches in the same order as the requested ids, not database order', async () => {
-    const { project } = await createFixtureScope(storage);
-
-    const first = await storage.observations.create({
-      projectId: project.id, teamId: project.teamId, content: 'A'
-    });
-    const second = await storage.observations.create({
-      projectId: project.id, teamId: project.teamId, content: 'B'
-    });
-    const third = await storage.observations.create({
-      projectId: project.id, teamId: project.teamId, content: 'C'
-    });
-
-    // Request in reverse-of-creation order, with a miss interleaved — the
-    // response must follow the REQUESTED order, not insertion/DB order.
-    const results = await storage.observations.getByIdsForScope({
-      ids: [third.id, 'does-not-exist', first.id, second.id],
-      projectId: project.id,
-      teamId: project.teamId
-    });
-
-    expect(results.map(o => o.id)).toEqual([third.id, first.id, second.id]);
-  });
-
-  it('returns an empty array from getByIdsForScope when given no ids, without querying', async () => {
-    const { project } = await createFixtureScope(storage);
-    const results = await storage.observations.getByIdsForScope({
-      ids: [],
-      projectId: project.id,
-      teamId: project.teamId
-    });
-    expect(results).toEqual([]);
-  });
-
-  it('builds chronological before/after context around a timeline anchor, scoped to project and team', async () => {
-    const { project } = await createFixtureScope(storage);
-    const other = await createFixtureScope(storage);
-    const ids: string[] = [];
-    for (let i = 0; i < 5; i++) {
-      const observation = await storage.observations.create({
-        projectId: project.id,
-        teamId: project.teamId,
-        content: `Timeline observation ${i}`
-      });
-      ids.push(observation.id);
-      // Postgres timestamp resolution + FK-free inserts can land in the same
-      // millisecond; the timeline ordering this test asserts depends on
-      // distinct created_at values, same as the app's own observation
-      // stream (spaced out by real agent activity in production).
-      await new Promise(resolve => setTimeout(resolve, 5));
+  it('anchors context and selected details within both team and project scope', async () => {
+    const own = await createFixtureScope(storage);
+    const foreign = await createFixtureScope(storage);
+    const sibling = await storage.projects.create({ teamId: own.project.teamId, name: 'sibling' });
+    const created = [];
+    for (const [index, scope] of [own.project, own.project, own.project, sibling, foreign.project].entries()) {
+      const row = await storage.observations.create({ projectId: scope.id, teamId: scope.teamId, content: `record ${index}` });
+      await client.query('UPDATE observations SET created_at = to_timestamp($2) WHERE id = $1', [row.id, 1000 + index]);
+      created.push(row);
     }
-    const otherProjectAnchor = await storage.observations.create({
-      projectId: other.project.id,
-      teamId: other.project.teamId,
-      content: 'Different project anchor'
-    });
-
-    const anchorId = ids[2];
-    const timeline = await storage.observations.timelineForScope({
-      anchorId,
-      projectId: project.id,
-      teamId: project.teamId,
-      depthBefore: 2,
-      depthAfter: 2
-    });
-
-    expect(timeline).not.toBeNull();
-    expect(timeline?.anchor.id).toBe(anchorId);
-    expect(timeline?.before.map(o => o.id)).toEqual([ids[0], ids[1]]);
-    expect(timeline?.after.map(o => o.id)).toEqual([ids[3], ids[4]]);
-
-    const crossScope = await storage.observations.timelineForScope({
-      anchorId: otherProjectAnchor.id,
-      projectId: project.id,
-      teamId: project.teamId
-    });
-    expect(crossScope).toBeNull();
-
-    const missing = await storage.observations.timelineForScope({
-      anchorId: 'does-not-exist',
-      projectId: project.id,
-      teamId: project.teamId
-    });
-    expect(missing).toBeNull();
+    const scope = { projectId: own.project.id, teamId: own.project.teamId };
+    expect((await storage.observations.timelineAround({ ...scope, anchorId: created[1].id, depthBefore: 1, depthAfter: 1 })).map(row => row.id))
+      .toEqual(created.slice(0, 3).map(row => row.id));
+    expect((await storage.observations.timelineAround({ ...scope, anchorId: created[1].id, depthBefore: 0, depthAfter: 0 })).map(row => row.id))
+      .toEqual([created[1].id]);
+    for (const anchorId of [created[3].id, created[4].id, 'missing']) {
+      expect(await storage.observations.timelineAround({ ...scope, anchorId })).toEqual([]);
+    }
+    expect(await storage.observations.timelineAround({ ...scope, teamId: foreign.project.teamId, anchorId: created[1].id })).toEqual([]);
+    expect((await storage.observations.getManyForScope({ ...scope, ids: [created[2].id, created[4].id, 'missing', created[0].id, created[2].id] })).map(row => row.id))
+      .toEqual([created[2].id, created[0].id]);
+    expect(await storage.observations.getManyForScope({ ...scope, teamId: foreign.project.teamId, ids: [created[1].id] })).toEqual([]);
+    expect(await storage.observations.getManyForScope({ ...scope, ids: [] })).toEqual([]);
+    await expect(storage.observations.timelineAround({ ...scope, anchorId: created[1].id, depthBefore: 21 })).rejects.toThrow('depth');
   });
 
-  it('respects depthBefore/depthAfter limits on the timeline window', async () => {
-    const { project } = await createFixtureScope(storage);
-    const ids: string[] = [];
-    for (let i = 0; i < 5; i++) {
-      const observation = await storage.observations.create({
-        projectId: project.id,
-        teamId: project.teamId,
-        content: `Bounded timeline observation ${i}`
-      });
-      ids.push(observation.id);
-      await new Promise(resolve => setTimeout(resolve, 5));
+  it('matches any term of a question, rare terms first, by bm25 on postgres-pgvector-textsearch', async () => {
+    if (!usesBm25Index(client)) {
+      // A server that preloads pg_textsearch must end up using it; only
+      // Postgres without it may skip.
+      const preload = await client.query<{ libs: string }>(`SELECT current_setting('shared_preload_libraries') AS libs`);
+      expect(preload.rows[0]!.libs).not.toContain('pg_textsearch');
+      console.warn('pg_textsearch is not installed and preloaded here; bm25 ranking not tested');
+      return;
     }
+    const team = await storage.teams.create({ name: 'team' });
+    const project = await storage.projects.create({ teamId: team.id, name: 'project' });
+    const create = (content: string) =>
+      storage.observations.create({ projectId: project.id, teamId: team.id, content });
+    const retry = await create('Raised the retry limit to five for the gateway client.');
+    const changes = [
+      await create('Change of plans: change the changelog format again.'),
+      await create('Change the header font.'),
+      await create('Change the footer colour.'),
+    ];
+    const lunch = await create('Lunch is at noon.');
+    const search = async (query: string) =>
+      (await storage.observations.search({ projectId: project.id, teamId: team.id, query })).map(o => o.id);
 
-    const timeline = await storage.observations.timelineForScope({
-      anchorId: ids[2],
-      projectId: project.id,
-      teamId: project.teamId,
-      depthBefore: 1,
-      depthAfter: 1
-    });
+    // "change" is in three observations and "retry" and "limit" in one, so
+    // the rare terms rank first; rows with no term are left out.
+    const results = await search('when did we change the retry limit');
+    expect(results[0]).toBe(retry.id);
+    expect(new Set(results)).toEqual(new Set([retry.id, ...changes.map(o => o.id)]));
+    expect(await search('retry pizza')).toEqual([retry.id]);
 
-    expect(timeline?.before.map(o => o.id)).toEqual([ids[1]]);
-    expect(timeline?.after.map(o => o.id)).toEqual([ids[3]]);
-  });
-
-  it('does not silently exclude same-timestamp siblings from the timeline window (same-transaction batch insert)', async () => {
-    const { project } = await createFixtureScope(storage);
-
-    // A single generation job persists every observation it produces inside
-    // one transaction (processGeneratedResponse.ts's withPostgresTransaction)
-    // — Postgres freezes now() for the whole transaction, so siblings from
-    // the same batch get an identical created_at. Reproduce that exactly
-    // (via a real BEGIN/COMMIT on the same client) rather than faking a
-    // timestamp, since that's the actual mechanism that triggers the bug.
-    await client.query('BEGIN');
-    const siblingIds: string[] = [];
-    for (const content of ['sibling A', 'sibling B', 'sibling C']) {
-      const observation = await storage.observations.create({
-        projectId: project.id,
-        teamId: project.teamId,
-        content
-      });
-      siblingIds.push(observation.id);
-    }
-    await client.query('COMMIT');
-
-    // A distinctly-later observation, so there's something unambiguous to
-    // find in "after" regardless of how the tied siblings sort against it.
-    await new Promise(resolve => setTimeout(resolve, 5));
-    const later = await storage.observations.create({
-      projectId: project.id,
-      teamId: project.teamId,
-      content: 'later observation'
-    });
-
-    const timeline = await storage.observations.timelineForScope({
-      anchorId: siblingIds[0],
-      projectId: project.id,
-      teamId: project.teamId,
-      depthBefore: 5,
-      depthAfter: 5
-    });
-
-    expect(timeline).not.toBeNull();
-    const contextIds = [...timeline!.before.map(o => o.id), ...timeline!.after.map(o => o.id)];
-    // Neither same-timestamp sibling is silently dropped from the window —
-    // which side of the anchor each lands on is an implementation detail
-    // (id-tiebroken, not creation-order), so this only asserts presence.
-    expect(contextIds).toContain(siblingIds[1]);
-    expect(contextIds).toContain(siblingIds[2]);
-    // The anchor never appears in its own before/after context.
-    expect(contextIds).not.toContain(siblingIds[0]);
-    // The distinctly-later observation is unambiguously placed after.
-    expect(timeline!.after.map(o => o.id)).toContain(later.id);
-  });
-
-  it('accepts a pre-fetched anchor row instead of re-fetching it by id (used by /v1/timeline when resolving from `query`)', async () => {
-    const { project } = await createFixtureScope(storage);
-    const ids: string[] = [];
-    for (let i = 0; i < 5; i++) {
-      const observation = await storage.observations.create({
-        projectId: project.id, teamId: project.teamId, content: `passthrough observation ${i}`
-      });
-      ids.push(observation.id);
-      await new Promise(resolve => setTimeout(resolve, 5));
-    }
-    const prefetchedAnchor = await storage.observations.getByIdForScope({
-      id: ids[2], projectId: project.id, teamId: project.teamId
-    });
-    expect(prefetchedAnchor).not.toBeNull();
-
-    const timeline = await storage.observations.timelineForScope({
-      anchorId: ids[2],
-      anchor: prefetchedAnchor!,
-      projectId: project.id,
-      teamId: project.teamId,
-      depthBefore: 2,
-      depthAfter: 2
-    });
-
-    expect(timeline).not.toBeNull();
-    expect(timeline?.anchor).toEqual(prefetchedAnchor!);
-    expect(timeline?.before.map(o => o.id)).toEqual([ids[0], ids[1]]);
-    expect(timeline?.after.map(o => o.id)).toEqual([ids[3], ids[4]]);
+    // Web-search syntax keeps its meaning on the bm25 path: a quoted phrase,
+    // an excluded -term and "or" filter as websearch_to_tsquery always did.
+    expect(await search('"header font"')).toEqual([changes[1]!.id]);
+    expect(await search('"font header"')).toEqual([]);
+    expect(await search('retry -gateway')).toEqual([]);
+    expect(new Set(await search('change -font'))).toEqual(new Set([changes[0]!.id, changes[2]!.id]));
+    expect(new Set(await search('retry or lunch'))).toEqual(new Set([retry.id, lunch.id]));
   });
 
   it('scopes observation generation_key idempotency to project and team', async () => {
@@ -790,6 +612,39 @@ describe('server beta postgres observation storage', () => {
       id: team.id,
       userId: 'outsider'
     })).resolves.toBeNull();
+  });
+
+  it('re-pins payload.generation_job_id to the surviving row on idempotent re-create', async () => {
+    const { project, event } = await createFixtureScopeWithEventJob(storage);
+
+    const first = await storage.observationGenerationJobs.create({
+      projectId: project.id,
+      teamId: project.teamId,
+      sourceType: 'agent_event',
+      sourceId: event.id,
+      agentEventId: event.id,
+      jobType: 'payload_id_drift',
+      payload: { generation_job_id: 'id-minted-for-the-first-insert' }
+    });
+
+    // The second create collides on idempotency_key. ON CONFLICT keeps the
+    // existing row, so the id minted for this attempt is discarded -- but the
+    // caller still put it in the payload it is handing over.
+    const second = await storage.observationGenerationJobs.create({
+      projectId: project.id,
+      teamId: project.teamId,
+      sourceType: 'agent_event',
+      sourceId: event.id,
+      agentEventId: event.id,
+      jobType: 'payload_id_drift',
+      payload: { generation_job_id: 'id-discarded-by-on-conflict' }
+    });
+
+    expect(second.id).toBe(first.id);
+    // The worker resolves the job through payload.generation_job_id. If the
+    // discarded id survived here, the row could never be locked and the job
+    // would be dropped silently while reporting success to the queue.
+    expect((second.payload as { generation_job_id?: string }).generation_job_id).toBe(first.id);
   });
 
   it('rejects illegal generation job lifecycle transitions and max-attempt retries', async () => {

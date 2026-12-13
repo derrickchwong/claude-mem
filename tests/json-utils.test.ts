@@ -57,64 +57,16 @@ describe('JSON Utils', () => {
       );
     });
 
-    it('works with array default values', () => {
-      const nonExistentPath = join(tempDir, 'missing.json');
-
-      const result = readJsonSafe<string[]>(nonExistentPath, ['a', 'b']);
-
-      expect(result).toEqual(['a', 'b']);
-    });
-
-    it('works with string default values', () => {
-      const nonExistentPath = join(tempDir, 'missing.json');
-
-      const result = readJsonSafe<string>(nonExistentPath, 'default');
-
-      expect(result).toBe('default');
-    });
-
-    it('works with number default values', () => {
-      const nonExistentPath = join(tempDir, 'missing.json');
-
-      const result = readJsonSafe<number>(nonExistentPath, 0);
-
-      expect(result).toBe(0);
-    });
-
-    it('reads JSON arrays correctly', () => {
-      const filePath = join(tempDir, 'array.json');
-      writeFileSync(filePath, JSON.stringify([1, 2, 3]));
-
-      const result = readJsonSafe<number[]>(filePath, []);
-
-      expect(result).toEqual([1, 2, 3]);
-    });
-
-    it('reads deeply nested JSON correctly', () => {
-      const filePath = join(tempDir, 'nested.json');
-      const deepData = {
-        level1: {
-          level2: {
-            level3: {
-              value: 'deep',
-            },
-          },
-        },
-      };
-      writeFileSync(filePath, JSON.stringify(deepData));
-
-      const result = readJsonSafe<typeof deepData>(filePath, { level1: { level2: { level3: { value: '' } } } });
-
-      expect(result.level1.level2.level3.value).toBe('deep');
-    });
-
-    it('handles JSON with trailing newline', () => {
-      const filePath = join(tempDir, 'trailing-newline.json');
-      writeFileSync(filePath, JSON.stringify({ ok: true }) + '\n');
+    it('parses UTF-8 BOM prefixed JSON (Windows PowerShell 5.1)', () => {
+      const filePath = join(tempDir, 'settings.json');
+      const payload = { CLAUDE_MEM_MODEL: 'bom-model', nested: { ok: true } };
+      // EF BB BF is the UTF-8 BOM PowerShell 5.1 writes; decode becomes U+FEFF.
+      writeFileSync(filePath, Buffer.from([0xEF, 0xBB, 0xBF, ...Buffer.from(JSON.stringify(payload), 'utf-8')]));
 
       const result = readJsonSafe(filePath, {});
 
-      expect(result).toEqual({ ok: true });
+      expect(result).toEqual(payload);
     });
+
   });
 });

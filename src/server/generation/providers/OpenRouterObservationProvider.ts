@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { resolveOpenRouterChatCompletionsUrl } from '../../../shared/openrouter-base-url.js';
-import { logger } from '../../../utils/logger.js';
+import { stripLeadingThinkBlock } from '../../../shared/assistant-text.js';
+import { resolveOpenRouterChatCompletionsUrl, isOpenRouterApiUrl } from '../../../shared/openrouter-base-url.js';
+import { openRouterAttributionHeaders, OPENROUTER_APP_URL, OPENROUTER_APP_TITLE } from '../../../shared/openrouter-attribution.js';
+import { withOpenRouterExtraBody } from '../../../shared/openrouter-extra-body.js';
+import { isCmemGatewayUrl } from '../../../shared/cmem-gateway.js';
+import { SettingsDefaultsManager } from '../../../shared/SettingsDefaultsManager.js';
 import {
-  ServerClassifiedProviderError,
-  classifyHttpProviderError,
-} from './shared/error-classification.js';
-import { buildServerGenerationPrompt } from './shared/prompt-builder.js';
+  postAndReadChatCompletion,
+  runChatCompletionsGeneration,
+} from './shared/chat-completions-observation-provider.js';
+import { ServerClassifiedProviderError } from './shared/error-classification.js';
 import type {
   ServerGenerationContext,
   ServerGenerationProvider,
   ServerGenerationResult,
 } from './shared/types.js';
-
-const DEFAULT_MODEL = 'anthropic/claude-3.5-sonnet';
 
 export interface OpenRouterObservationProviderOptions {
   apiKey: string;
@@ -29,13 +31,13 @@ export interface OpenRouterObservationProviderOptions {
   maxOutputTokens?: number;
   siteUrl?: string;
   appName?: string;
+  /**
+   * CLAUDE_MEM_OPENROUTER_EXTRA_BODY, parsed: provider-specific request fields
+   * merged into every request, under the worker's rules (protected fields
+   * stay, never sent to the cmem gateway).
+   */
+  extraBody?: Record<string, unknown>;
   fetchImpl?: typeof fetch;
-}
-
-interface OpenRouterResponse {
-  choices?: Array<{ message?: { content?: string } }>;
-  usage?: { total_tokens?: number };
-  error?: { code?: string | number; message?: string };
 }
 
 export class OpenRouterObservationProvider implements ServerGenerationProvider {
@@ -46,6 +48,7 @@ export class OpenRouterObservationProvider implements ServerGenerationProvider {
   private readonly maxOutputTokens: number;
   private readonly siteUrl: string;
   private readonly appName: string;
+  private readonly extraBody: Record<string, unknown> | undefined;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: OpenRouterObservationProviderOptions) {
@@ -57,11 +60,15 @@ export class OpenRouterObservationProvider implements ServerGenerationProvider {
     }
     this.apiKey = options.apiKey;
     // Model is passed verbatim so arbitrary OpenAI-compatible ids work. #2393.
-    this.model = options.model ?? DEFAULT_MODEL;
+    // Without one, use the worker's OpenRouter default: the old hard-coded
+    // 'anthropic/claude-3.5-sonnet' left OpenRouter's catalog, so every
+    // unconfigured server-runtime request was rejected.
+    this.model = options.model ?? SettingsDefaultsManager.getAllDefaults().CLAUDE_MEM_OPENROUTER_MODEL;
     this.apiUrl = resolveOpenRouterChatCompletionsUrl(options.baseUrl);
     this.maxOutputTokens = options.maxOutputTokens ?? 4096;
-    this.siteUrl = options.siteUrl ?? 'https://github.com/thedotmack/claude-mem';
-    this.appName = options.appName ?? 'claude-mem';
+    this.siteUrl = options.siteUrl ?? OPENROUTER_APP_URL;
+    this.appName = options.appName ?? OPENROUTER_APP_TITLE;
+    this.extraBody = options.extraBody;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -69,102 +76,48 @@ export class OpenRouterObservationProvider implements ServerGenerationProvider {
     context: ServerGenerationContext,
     signal?: AbortSignal,
   ): Promise<ServerGenerationResult> {
-    const { prompt, skippedAll } = buildServerGenerationPrompt(context);
-    if (skippedAll) {
-      return {
-        rawText: '<skip_summary reason="all_events_private" />',
-        providerLabel: this.providerLabel,
-        modelId: this.model,
-      };
-    }
-
-    let response: Response;
-    try {
-      response = await this.postChatCompletion(prompt, signal);
-    } catch (networkError) {
-      const err = networkError instanceof Error ? networkError : new Error(String(networkError));
-      throw classifyHttpProviderError({
-        cause: err,
-        providerLabel: 'OpenRouter',
-      });
-    }
-
-    if (!response.ok) {
-      const bodyText = await safeReadBody(response);
-      throw classifyHttpProviderError({
-        status: response.status,
-        bodyText,
-        headers: response.headers,
-        cause: new Error(`OpenRouter API error: ${response.status} - ${bodyText}`),
-        providerLabel: 'OpenRouter',
-      });
-    }
-
-    let data: OpenRouterResponse;
-    try {
-      data = (await response.json()) as OpenRouterResponse;
-    } catch (parseError) {
-      const err = parseError instanceof Error ? parseError : new Error(String(parseError));
-      throw new ServerClassifiedProviderError('OpenRouter returned invalid JSON', {
-        kind: 'parse_error',
-        cause: err,
-      });
-    }
-
-    if (data.error) {
-      throw classifyHttpProviderError({
-        status: response.status,
-        bodyText: `${data.error.code ?? ''} ${data.error.message ?? ''}`,
-        headers: response.headers,
-        cause: new Error(`OpenRouter API error: ${data.error.code} - ${data.error.message}`),
-        providerLabel: 'OpenRouter',
-      });
-    }
-
-    const rawText = data.choices?.[0]?.message?.content?.trim() ?? '';
-    if (!rawText) {
-      logger.warn('SDK', 'OpenRouter returned empty content', {
-        provider: 'openrouter',
-        model: this.model,
-      });
-    }
-
-    const tokensUsed = typeof data.usage?.total_tokens === 'number' ? data.usage.total_tokens : undefined;
-
-    return {
-      rawText,
-      ...(tokensUsed !== undefined ? { tokensUsed } : {}),
-      providerLabel: this.providerLabel,
-      modelId: this.model,
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.apiKey}`,
+      ...openRouterAttributionHeaders(this.siteUrl, this.appName),
+      'Content-Type': 'application/json',
     };
-  }
 
-  private postChatCompletion(prompt: string, signal?: AbortSignal): Promise<Response> {
-    return this.fetchImpl(this.apiUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        'HTTP-Referer': this.siteUrl,
-        'X-Title': this.appName,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: this.model,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.3,
-        max_tokens: this.maxOutputTokens,
-      }),
+    return runChatCompletionsGeneration({
+      context,
+      providerLabel: this.providerLabel,
+      errorLabel: 'OpenRouter',
+      model: this.model,
+      normalizeText: stripLeadingThinkBlock,
+      buildBody: (prompt, forceReasoningOff) => this.buildChatBody(prompt, forceReasoningOff),
+      postAndRead: (_prompt, _forceReasoningOff, body, abortSignal) =>
+        postAndReadChatCompletion({
+          fetchImpl: this.fetchImpl,
+          apiUrl: this.apiUrl,
+          headers,
+          body,
+          maxOutputTokens: this.maxOutputTokens,
+          errorLabel: 'OpenRouter',
+          logProvider: this.providerLabel,
+          signal: abortSignal,
+        }),
       signal,
     });
   }
-}
 
-async function safeReadBody(response: Response): Promise<string> {
-  try {
-    return await response.text();
-  } catch (readError) {
-    const err = readError instanceof Error ? readError : new Error(String(readError));
-    logger.warn('SDK', 'Failed to read OpenRouter error response body', { provider: 'openrouter' }, err);
-    return '';
+  private buildChatBody(prompt: string, forceReasoningOff: boolean): Record<string, unknown> {
+    const reachesOpenRouter = isOpenRouterApiUrl(this.apiUrl) || isCmemGatewayUrl(this.apiUrl);
+    return withOpenRouterExtraBody({
+      model: this.model,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.3,
+      // Ask for one JSON body, as the worker does (#3668). A gateway that
+      // streams by default answers with text/event-stream, which
+      // response.json() cannot read, and `stream` is protected from the extra
+      // body. The cmem gateway never streams unasked; its requests stay as
+      // they are. Reasoning off wherever the body reaches OpenRouter, and on
+      // the one-shot retry for a custom gateway.
+      ...(reachesOpenRouter || forceReasoningOff ? { reasoning: { enabled: false } } : {}),
+      ...(isCmemGatewayUrl(this.apiUrl) ? {} : { stream: false }),
+    }, this.extraBody, this.apiUrl, forceReasoningOff);
   }
 }

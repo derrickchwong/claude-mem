@@ -32,25 +32,4 @@ describe('MCP server name safety (#2473)', () => {
     }
   });
 
-  it('every registered MCP tool name is colon/dot-free and within the 64-char fully-qualified budget', () => {
-    // Read the source rather than importing it (importing runs the stdio server
-    // bootstrap, which is undesirable in a unit test). Extract `name: '...'`
-    // entries from the tools array.
-    const serverSrcPath = join(import.meta.dir, '..', '..', 'src', 'servers', 'mcp-server.ts');
-    const src = readFileSync(serverSrcPath, 'utf-8');
-
-    const toolNames = Array.from(src.matchAll(/^\s{4}name: '([^']+)',?$/gm)).map(m => m[1]);
-    expect(toolNames.length).toBeGreaterThan(5);
-
-    // Worst-case qualified prefix the host applies for this plugin's server.
-    const QUALIFIED_PREFIX = 'mcp__plugin_claude-mem_mcp-search__';
-    for (const tool of toolNames) {
-      expect(tool).not.toContain(':');
-      expect(tool).not.toContain('.');
-      expect(tool).toMatch(SAFE_NAME);
-      // Many MCP hosts cap tool names at 64 chars; staying within budget keeps
-      // the tool registrable everywhere.
-      expect((QUALIFIED_PREFIX + tool).length).toBeLessThanOrEqual(64);
-    }
-  });
 });

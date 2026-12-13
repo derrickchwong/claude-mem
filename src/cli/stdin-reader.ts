@@ -1,9 +1,9 @@
 
 import { logger } from '../utils/logger.js';
+import type { Readable } from 'node:stream';
 
-function isStdinAvailable(): boolean {
+function isStdinAvailable(stdin: Readable & { isTTY?: boolean }): boolean {
   try {
-    const stdin = process.stdin;
 
     if (stdin.isTTY) {
       return false;
@@ -33,12 +33,35 @@ function tryParseJson(input: string): { success: true; value: unknown } | { succ
   }
 }
 
-const SAFETY_TIMEOUT_MS = 30000;
+// A complete JSON object or array ends in `}` or `]` (before trailing
+// whitespace). Checking that first keeps the early parse in onData from
+// re-parsing the whole buffer on every chunk: a multi-MiB tool result
+// arrives in many chunks, and parsing all of it each time is quadratic.
+// Same gate as the launcher's collectStdin (src/launcher/claude-mem-launcher.ts).
+function mayBeCompleteJson(input: string): boolean {
+  for (let i = input.length - 1; i >= 0; i--) {
+    const char = input[i];
+    if (char === ' ' || char === '\n' || char === '\r' || char === '\t') continue;
+    return char === '}' || char === ']';
+  }
+  return false;
+}
 
-export async function readJsonFromStdin(): Promise<unknown> {
-  if (!isStdinAvailable()) {
+export const SAFETY_TIMEOUT_MS = 30000;
+
+export interface ReadJsonFromStdinOptions {
+  safetyTimeoutMs?: number;
+  stdin?: Readable;
+}
+
+export async function readJsonFromStdin(options: ReadJsonFromStdinOptions = {}): Promise<unknown> {
+  let stdin: Readable;
+  try { stdin = options.stdin ?? process.stdin; } catch { return undefined; }
+  if (!isStdinAvailable(stdin)) {
     return undefined;
   }
+
+  const safetyTimeoutMs = options.safetyTimeoutMs ?? SAFETY_TIMEOUT_MS;
 
   return new Promise((resolve, reject) => {
     let input = '';
@@ -46,9 +69,9 @@ export async function readJsonFromStdin(): Promise<unknown> {
 
     const cleanup = () => {
       try {
-        process.stdin.removeAllListeners('data');
-        process.stdin.removeAllListeners('end');
-        process.stdin.removeAllListeners('error');
+        stdin.removeListener('data', onData);
+        stdin.removeListener('end', onEnd);
+        stdin.removeListener('error', onError);
       } catch {
         // Ignore cleanup errors
       }
@@ -83,20 +106,20 @@ export async function readJsonFromStdin(): Promise<unknown> {
       if (!resolved) {
         if (!tryResolveWithJson()) {
           if (input.trim()) {
-            rejectWith(new Error(`Incomplete JSON after ${SAFETY_TIMEOUT_MS}ms: ${input.slice(0, 100)}...`));
+            rejectWith(new Error(`Incomplete JSON after ${safetyTimeoutMs}ms: ${input.slice(0, 100)}...`));
           } else {
             resolveWith(undefined);
           }
         }
       }
-    }, SAFETY_TIMEOUT_MS);
+    }, safetyTimeoutMs);
 
     const onData = (chunk: Buffer | string) => {
       input += chunk;
 
-      if (tryResolveWithJson()) {
-        return;
-      }
+      // EOF and the safety timeout still parse whatever arrived, so other
+      // JSON values are read as before; only the early resolve is gated.
+      if (mayBeCompleteJson(input)) tryResolveWithJson();
     };
 
     const onEnd = () => {
@@ -118,9 +141,10 @@ export async function readJsonFromStdin(): Promise<unknown> {
     };
 
     try {
-      process.stdin.on('data', onData);
-      process.stdin.on('end', onEnd);
-      process.stdin.on('error', onError);
+      stdin.setEncoding('utf8');
+      stdin.on('data', onData);
+      stdin.on('end', onEnd);
+      stdin.on('error', onError);
     } catch (error) {
       logger.debug('HOOK', 'Failed to attach stdin listeners', { error: error instanceof Error ? error.message : String(error) });
       resolved = true;
