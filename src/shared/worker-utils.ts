@@ -2503,6 +2503,13 @@ export async function executeWithWorkerFallback<T = unknown>(
   body?: unknown,
   options: WorkerFallbackOptions = {},
 ): Promise<WorkerCallResult<T>> {
+  // Repave uses the shared server as the only memory backend in server mode.
+  // Falling back would spawn a private worker and can emit blocking hook errors.
+  const runtime = loadFromFileOnce().CLAUDE_MEM_RUNTIME?.trim().toLowerCase();
+  if (runtime === 'server' || runtime === 'server-beta') {
+    logger.warn('HOOK', 'Shared memory server unavailable; skipping local worker fallback');
+    return { continue: true, reason: 'server_unavailable', [WORKER_FALLBACK_BRAND]: true };
+  }
   const startedAt = Date.now();
   const boundedStartup = options.workerStartupTimeoutMs !== undefined;
   const alive = boundedStartup

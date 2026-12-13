@@ -55,6 +55,8 @@ import { readSetupState, type SetupStateFile } from '../../shared/setup-state.js
 import { hasPendingInstallSetup } from '../../shared/setup-install.js';
 import { projectsQueryString, projectsQueryValues, type ProjectExclusionCatalog } from '../../shared/project-list.js';
 import { CONTEXT_OUTPUT_LIMIT } from '../../services/context/ContextBudget.js';
+import { SERVER_CONTEXT_MAX_LIMIT, SERVER_CONTEXT_RECENT_DEFAULT_LIMIT } from '../../shared/server-context-limits.js';
+import { formatContextBlockWithinBudget, type ContextBlockObservation } from '../../server/context-block.js';
 import { consumeTelemetryNotice } from '../../services/telemetry/consent.js';
 import { awaitSessionStartCardSlotForRequest, writeSessionStartCardSlot } from '../session-start-card-slot-writer.js';
 import {
@@ -371,35 +373,58 @@ export function composeSessionStartContext(
   return join(notices, fittedTeam, body);
 }
 
-// Plan-24 step 4 (#2991): in server runtime every write goes to the shared
-// server, so SessionStart reads from it too, straight from this hook process.
-// The rows go through the same renderer and 10,000-character budget as the
-// worker's /api/context/inject (#4112). No local worker is started or asked,
-// and a server that cannot answer yields an empty block (logged as
-// [server-fallback]), never stale local rows. One read serves both the model
-// block and the colored terminal copy, and it is bounded by what the host's
-// SessionStart limit leaves (Codex kills the hook at 20 s, the client's own
-// default is 30 s).
+// Repave server-runtime SessionStart: reads the shared server directly via
+// POST /v1/context (project-scoped, no folderProjects filter so worktrees and
+// IDE sessions share project memory) and formats the returned rows with
+// formatContextBlockWithinBudget (`# Project memory: <N> memories, newest first`
+// + `[memory:<id> · <YYYY-MM-DD>] <title>`), fitted to the host output budget.
+// Never touches local SQLite; degrades to empty strings on server failure.
 async function renderSessionStartFromServer(
   runtime: ServerRuntimeContext,
   contextInput: ContextInput,
-  withColoredTerminalRender: boolean,
-  modeId: string,
+  _withColoredTerminalRender: boolean,
+  _modeId: string,
   host: string | undefined,
 ): Promise<{ model: string; terminal: string }> {
-  const [{ generateServerSessionStartContext }, { ModeManager }] = await Promise.all([
-    import('../../services/context/ContextBuilder.js'),
-    import('../../services/domain/ModeManager.js'),
-  ]);
-  // The worker loads the active mode at boot. This hook process has no worker,
-  // so it loads the same mode itself: the renderer reads its observation types,
-  // emojis and legend.
-  ModeManager.getInstance().loadMode(modeId);
-  const { model, terminal } = await generateServerSessionStartContext(runtime, contextInput, {
-    withTerminalRender: withColoredTerminalRender,
-    timeoutMs: serverSessionStartBudgetMs(host),
-  });
-  return { model, terminal: terminal ?? model };
+  const settings = loadFromFileOnce();
+  const configuredLimit = Number.parseInt(settings.CLAUDE_MEM_CONTEXT_OBSERVATIONS ?? '', 10);
+  const limit = Math.max(
+    1,
+    Math.min(
+      SERVER_CONTEXT_MAX_LIMIT,
+      Number.isFinite(configuredLimit) && configuredLimit > 0
+        ? configuredLimit
+        : SERVER_CONTEXT_RECENT_DEFAULT_LIMIT,
+    ),
+  );
+  const room = Math.max(0, CONTEXT_OUTPUT_LIMIT - (contextInput.reserveChars ?? 0));
+
+  try {
+    const result = await runtime.client.contextObservations(
+      { projectId: runtime.projectId, limit },
+      { timeoutMs: serverSessionStartBudgetMs(host) },
+    );
+    const observations: ContextBlockObservation[] = Array.isArray(result?.observations)
+      ? result.observations
+          .filter((row): row is typeof row & { id: string; content: string } =>
+            typeof row?.id === 'string' && typeof row?.content === 'string')
+          .map(row => ({
+            id: row.id,
+            content: row.content,
+            metadata: (row.metadata && typeof row.metadata === 'object' ? row.metadata : {}) as Record<string, unknown>,
+            createdAtEpoch: Number(row.createdAtEpoch ?? row.created_at_epoch) || Date.now(),
+          }))
+      : [];
+    const block = observations.length > 0
+      ? formatContextBlockWithinBudget(observations, 'newest-first', room)
+      : (typeof result?.context === 'string' ? result.context.trim() : '');
+    return { model: block, terminal: block };
+  } catch (error) {
+    logger.warn('HOOK', '[server-fallback] session-start context unavailable from the server', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { model: '', terminal: '' };
+  }
 }
 
 /** SQLite NOCASE folds only ASCII letters when comparing project keys. */

@@ -234,41 +234,35 @@ describe('SessionStart in server runtime (plan-24 step 4)', () => {
 
     const output = parseHookOutput(result.stdout);
     const additionalContext = output.hookSpecificOutput?.additionalContext ?? '';
-    // Rendered through the local renderer and budget, not the route's raw
-    // pre-joined `context` string.
-    expect(additionalContext).toStartWith(`Access Claude-Mem Rules + Tools: ${join(dataDir, 'RULES-AND-TOOLS.md')}\n\n`);
-    // Server runtime renders here, so the file the line points to is written here too.
-    expect(readFileSync(join(dataDir, 'RULES-AND-TOOLS.md'), 'utf-8')).toContain('Fetch details: observation_search');
+    // Repave formats server-mode SessionStart with full memory ids and dates
+    // so transcripts and memory-usage tracking identify every injected record.
+    expect(additionalContext).toStartWith('# Project memory: 2 memories, newest first\n\n');
+    expect(additionalContext).toContain('[memory:3f2a9c1e-5b7d-4e8f-9a0b-1c2d3e4f5a6b · ');
     expect(additionalContext).toContain('Import no longer aborts on a bad row');
-    expect(additionalContext).toContain('Stop one bad row from aborting the restore');
-    expect(additionalContext).not.toContain('Fixed the import batch abort\n\nsummary body');
+    expect(additionalContext).toContain('[memory:7c8d9e0f-1a2b-4c3d-8e4f-5a6b7c8d9e0f · ');
 
     // The terminal copy links the viewer the server serves, not a local worker.
-    expect(output.systemMessage ?? '').toContain(`\n\nView Observations Live @ ${serverBaseUrl} · 2 lines`);
+    expect(output.systemMessage ?? '').toContain(`View Observations Live @ ${serverBaseUrl}`);
     expect(output.systemMessage ?? '').not.toContain(`localhost:${workerPort}`);
 
-    // ONE recency read (no query key) per session start, scoped to this folder
-    // and platform and sent with the server API key. The model block and the
-    // colored terminal copy both render from its rows (#3227 read twice).
+    // ONE recency read (no query key, no folderProjects filter so worktrees
+    // share project memory) sent with the server API key.
     expect(contextRequests.length).toBe(1);
     const [request] = contextRequests;
     expect(request.authorization).toBe('Bearer cmem_test_key');
     expect(request.body.projectId).toBe('server-project-1');
     expect('query' in request.body).toBe(false);
-    expect(request.body.folderProjects).toEqual([projectName]);
-    expect(request.body.platformSource).toBe('claude');
-    // CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY defaults on: subagent rows stay out.
-    expect(request.body.excludeSubagents).toBe(true);
+    expect('folderProjects' in request.body).toBe(false);
   }, 30_000);
 
-  it('asks the server for subagent rows too when CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY is false', async () => {
-    writeSettings(startFakeServer(), { CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY: 'false' });
+  it('honors CLAUDE_MEM_CONTEXT_OBSERVATIONS as the /v1/context limit', async () => {
+    writeSettings(startFakeServer(), { CLAUDE_MEM_CONTEXT_OBSERVATIONS: '25' });
 
     const result = await runWorkerService(['hook', 'claude-code', 'context'], sessionStartInput());
 
     expect(result.exitCode).toBe(0);
     expect(contextRequests.length).toBe(1);
-    expect(contextRequests[0].body.excludeSubagents).toBe(false);
+    expect(contextRequests[0].body.limit).toBe(25);
   }, 30_000);
 
   it('returns an empty block quickly when the server cannot answer, with no stale local rows', async () => {

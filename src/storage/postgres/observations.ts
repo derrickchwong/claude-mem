@@ -407,6 +407,36 @@ export class PostgresObservationRepository {
     return result.rows.map(mapObservationRow);
   }
 
+  // Offset paging for GET /v1/memories. (created_at, id) is a total order, so
+  // consecutive pages neither repeat nor skip a row that shares a timestamp.
+  async listPageForScope(input: {
+    projectId: string;
+    teamId: string;
+    limit: number;
+    offset: number;
+    order: 'created_desc' | 'created_asc';
+  }): Promise<{ observations: PostgresObservation[]; total: number }> {
+    const direction = input.order === 'created_asc' ? 'ASC' : 'DESC';
+    const rows = await this.client.query<ObservationRow>(
+      `
+        SELECT * FROM observations
+        WHERE project_id = $1 AND team_id = $2
+        ORDER BY created_at ${direction}, id ${direction}
+        LIMIT $3 OFFSET $4
+      `,
+      [input.projectId, input.teamId, input.limit, input.offset]
+    );
+    const count = await queryOne<{ total: string }>(
+      this.client,
+      'SELECT count(*)::text AS total FROM observations WHERE project_id = $1 AND team_id = $2',
+      [input.projectId, input.teamId]
+    );
+    return {
+      observations: rows.rows.map(mapObservationRow),
+      total: Number(count?.total ?? 0),
+    };
+  }
+
   // `query` is optional. Without one the FTS predicate and ranking drop out and
   // rows come back newest first by creation time: the "what happened recently"
   // read a session-start block needs (/v1/context). Ordered by `created_at`,
@@ -545,6 +575,42 @@ export class PostgresObservationRepository {
         ...(substringSearch?.params ?? [])
       ]
     );
+    if (result.rows.length === 0 && query && !bm25 && !substringSearch) {
+      const relaxed = buildOrFallbackFtsQuery(query);
+      if (relaxed) {
+        const relaxedResult = await this.client.query<ObservationRow>(
+          `
+            SELECT observations.*,
+              COALESCE(NULLIF(server_sessions.content_session_id, ''), server_sessions.external_session_id) AS content_session_id,
+              server_sessions.platform_source AS platform_source
+            FROM observations
+            LEFT JOIN server_sessions
+              ON server_sessions.id = observations.server_session_id
+              AND server_sessions.project_id = observations.project_id
+              AND server_sessions.team_id = observations.team_id
+            WHERE ${SEARCH_SCOPE_SQL}
+              AND ${observationModeFilterSql('$9', '$10')}
+              AND observations.content_search @@ websearch_to_tsquery('english', $3)
+            ORDER BY ts_rank(observations.content_search, websearch_to_tsquery('english', $3)) DESC,
+              observations.updated_at DESC
+            LIMIT $4
+          `,
+          [
+            input.projectId,
+            input.teamId,
+            relaxed,
+            input.limit ?? 20,
+            platformSource,
+            folderProjects,
+            input.excludeSubagents === true,
+            input.summary ?? null,
+            input.observationTypes ?? null,
+            input.observationConcepts ?? null,
+          ]
+        );
+        return relaxedResult.rows.map(mapObservationRow);
+      }
+    }
     return result.rows.filter(row => !bm25MatchesAnyTerm || row.matches_query).map(mapObservationRow);
   }
 
@@ -921,4 +987,22 @@ function mapObservationSourceRow(row: ObservationSourceRow): PostgresObservation
     metadata: toJsonObject(row.metadata),
     createdAtEpoch: toEpoch(row.created_at)
   };
+}
+
+// Agents write verbose natural-language search queries ("Student Application
+// Details prototype Figma update"); websearch_to_tsquery ANDs bare words, so
+// a single off-vocabulary word zeroes the whole result set. This builds the
+// relaxed second-pass query: the same words OR'd, ranked by ts_rank so
+// multi-word hits still sort first. Queries that already use websearch
+// operators (quoted phrases, OR, -exclusions) express deliberate intent and
+// are never rewritten; single-word queries have nothing to relax.
+export function buildOrFallbackFtsQuery(query: string): string | null {
+  if (/["']/.test(query) || /\bOR\b/.test(query) || /(^|\s)-\S/.test(query)) {
+    return null;
+  }
+  const words = query.split(/\s+/).filter(Boolean);
+  if (words.length < 2) {
+    return null;
+  }
+  return words.join(' OR ');
 }
