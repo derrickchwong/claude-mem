@@ -97,7 +97,7 @@ export function sendUiMissingPage(res: Response, uiName: string): void {
  *   worker keeps answering through the whole graceful-shutdown window, far
  *   longer than the first poll, so "healthy" alone confirms the corpse.
  * - /api/readiness ok. A bound port is not a ready worker; the successor opens
- *   the database, bootstraps chroma and connects MCP after it starts listening.
+ *   the database, connects MCP after it starts listening.
  */
 const RESTART_PAGE_HTML = `<!doctype html>
 <html lang="en">
@@ -173,7 +173,7 @@ const RESTART_PAGE_HTML = `<!doctype html>
       if (typeof body.pid === 'number' && body.pid === outgoingPid) return false;
   
       // Binding the port is not being ready to observe: the successor opens the
-      // database, bootstraps chroma and connects MCP after it starts listening,
+      // database, connects MCP after it starts listening,
       // and readiness stays 503 through all of it. This is the same signal the
       // CLI restart path verifies. 404 means a worker too old to expose it.
       const readiness = await fetch('/api/readiness', { cache: 'no-store', signal, ...authInit });
@@ -353,20 +353,20 @@ export class ViewerRoutes extends BaseRouteHandler {
       timestamp: Date.now()
     });
 
-    void (async () => {
-      try {
-        const isProcessing = await this.sessionManager.isAnySessionProcessing();
-        const queueDepth = await this.sessionManager.getTotalActiveWork();
-        this.sseBroadcaster.sendToClient(res, {
-          type: 'processing_status',
-          isProcessing,
-          queueDepth
-        });
-      } catch (error) {
-        logger.warn('HTTP', 'Failed to broadcast initial processing status', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    })();
+    // Use the same synchronous queue-depth source as the live broadcaster.
+    // No await between subscription and snapshot: a later live status cannot
+    // be overwritten by an older asynchronous connection snapshot.
+    try {
+      const queueDepth = this.sessionManager.getTotalQueueDepth();
+      this.sseBroadcaster.sendToClient(res, {
+        type: 'processing_status',
+        isProcessing: queueDepth > 0,
+        queueDepth
+      });
+    } catch (error) {
+      logger.warn('HTTP', 'Failed to broadcast initial processing status', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   });
 }
